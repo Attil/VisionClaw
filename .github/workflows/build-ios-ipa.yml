@@ -1,0 +1,57 @@
+name: Build iOS IPA (Unsigned for Sideloadly)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Create Secrets.swift from example
+        run: |
+          cp samples/CameraAccess/CameraAccess/Secrets.swift.example samples/CameraAccess/CameraAccess/Secrets.swift
+
+      - name: Resolve Swift Packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project samples/CameraAccess/CameraAccess.xcodeproj \
+            -scheme CameraAccess
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project samples/CameraAccess/CameraAccess.xcodeproj \
+            -scheme CameraAccess \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            META_APP_ID="" \
+            CLIENT_TOKEN="" \
+            build
+
+      - name: Package VisionClaw.ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/CameraAccess.app Payload/
+          zip -r VisionClaw.ipa Payload
+
+      - name: Upload VisionClaw.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisionClaw-iOS-IPA
+          path: VisionClaw.ipa
+          retention-days: 14

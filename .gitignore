@@ -10,3 +10,9 @@ samples/CameraAccessAndroid/local.properties
 
 # Machine-local symlinks to the DAT SDK skills (absolute paths, not portable)
 .claude/skills/
+
+# Local secrets & Python virtual environments
+.env
+**/.env
+.venv/
+**/.venv/

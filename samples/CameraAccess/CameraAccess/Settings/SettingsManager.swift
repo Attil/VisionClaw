@@ -113,7 +113,7 @@ final class SettingsManager {
   var intelligenceEngine: IntelligenceEngine {
     get {
       guard let raw = defaults.string(forKey: IntelligenceEngine.defaultsKey),
-            let engine = IntelligenceEngine(rawValue: raw) else { return .openai }
+            let engine = IntelligenceEngine(rawValue: raw) else { return .gemini }
       return engine
     }
     set { defaults.set(newValue.rawValue, forKey: IntelligenceEngine.defaultsKey) }
@@ -137,7 +137,7 @@ final class SettingsManager {
   static let assistiveModeKey = "assistiveMode"
 
   var assistiveMode: Bool {
-    get { defaults.bool(forKey: Self.assistiveModeKey) }
+    get { defaults.object(forKey: Self.assistiveModeKey) as? Bool ?? true }
     set { defaults.set(newValue, forKey: Self.assistiveModeKey) }
   }
 
