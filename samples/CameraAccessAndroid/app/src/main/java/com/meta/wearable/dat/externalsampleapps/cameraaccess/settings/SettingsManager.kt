@@ -19,7 +19,7 @@ enum class IntelligenceEngine(val value: String, val label: String) {
 
     companion object {
         fun fromValue(value: String?): IntelligenceEngine =
-            entries.firstOrNull { it.value == value } ?: OPENAI
+            entries.firstOrNull { it.value == value } ?: GEMINI
     }
 }
 
@@ -138,7 +138,7 @@ object SettingsManager {
      * default, so everyone else's experience is unchanged.
      */
     var assistiveMode: Boolean
-        get() = prefs.getBoolean("assistiveMode", false)
+        get() = prefs.getBoolean("assistiveMode", true)
         set(value) = prefs.edit().putBoolean("assistiveMode", value).apply()
 
     var webrtcSignalingURL: String
