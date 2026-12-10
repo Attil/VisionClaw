@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    paths:
+      - 'samples/CameraAccess/**'
+      - '.github/workflows/build-ios-ipa.yml'
 
 jobs:
   build-ios:
