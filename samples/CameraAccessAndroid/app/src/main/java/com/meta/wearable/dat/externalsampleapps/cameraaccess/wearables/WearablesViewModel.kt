@@ -29,7 +29,6 @@ import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionError
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
-import com.meta.wearable.dat.mockdevice.MockDeviceKit
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,7 +62,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // Monitor device selector for active device
     deviceSelectorJob =
         viewModelScope.launch {
-          deviceSelector.activeDevice(Wearables.devices).collect { device ->
+          deviceSelector.activeDeviceFlow().collect { device ->
             _uiState.update { it.copy(hasActiveDevice = device != null) }
           }
         }
@@ -73,7 +72,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
       Wearables.registrationState.collect { value ->
         val previousState = _uiState.value.registrationState
         val showGettingStartedSheet =
-            value is RegistrationState.Registered && previousState is RegistrationState.Registering
+            value == RegistrationState.REGISTERED && previousState == RegistrationState.REGISTERING
         _uiState.update {
           it.copy(registrationState = value, isGettingStartedSheetVisible = showGettingStartedSheet)
         }
@@ -82,7 +81,7 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
     // This automatically updates when devices are discovered, connected, or disconnected
     viewModelScope.launch {
       Wearables.devices.collect { value ->
-        val hasMockDevices = MockDeviceKit.getInstance(getApplication()).pairedDevices.isNotEmpty()
+        val hasMockDevices = false
         _uiState.update {
           it.copy(devices = value.toList().toImmutableList(), hasMockDevices = hasMockDevices)
         }
@@ -164,6 +163,10 @@ class WearablesViewModel(application: Application) : AndroidViewModel(applicatio
           PermissionError.REQUEST_IN_PROGRESS,
           PermissionError.REQUEST_TIMEOUT,
           PermissionError.INTERNAL_ERROR -> {
+            Log.i(TAG, "glasses connection issue: ${error.description}")
+            _uiState.update { it.copy(glassesIssue = GlassesIssue.Reconnecting) }
+          }
+          else -> {
             Log.i(TAG, "glasses connection issue: ${error.description}")
             _uiState.update { it.copy(glassesIssue = GlassesIssue.Reconnecting) }
           }
