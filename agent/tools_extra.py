@@ -1,0 +1,482 @@
+"""Additional Gemini-powered and personal tools for VisionClaw (Polish assistive edition).
+
+Includes:
+1. Detailed photo analysis using Gemini Vision + optional Google Search grounding.
+2. Calendar read/create supporting BOTH iCloud/iOS (CalDAV) and Google Calendar (REST + OAuth refresh token).
+3. Email sending over SMTP (works with Gmail App Password, iCloud Mail App Password, or any SMTP server)
+   with mandatory spoken confirmation and a simple alias address book (EMAIL_CONTACTS).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import os
+import smtplib
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import aiohttp
+from google import genai
+from google.genai import types as genai_types
+
+logger = logging.getLogger("visionclaw-tools")
+
+_POLISH_DAYS = [
+    "poniedziałek",
+    "wtorek",
+    "środa",
+    "czwartek",
+    "piątek",
+    "sobota",
+    "niedziela",
+]
+
+_VISION_PROMPT = """Jesteś asystentką wizualną osoby niewidomej. Odpowiadaj ZAWSZE po polsku, czysto i jasno, w formie gotowej do przeczytania na głos (bez markdownu, bez gwiazdek, bez wypunktowań z myślnikami).
+
+Zasady:
+- Jeśli pytanie dotyczy tekstu (etykieta, lek, ulotka, rachunek, data ważności, cena, skład): przeczytaj widoczny tekst DOSŁOWNIE, słowo po słowie. Jeśli jakiś fragment jest rozmazany, ucięty lub nieczytelny — powiedz wprost, czego nie widać, i podpowiedz jak obrócić lub przybliżyć obiekt. NIGDY nie zgaduj nazw leków, dawek, dat ani kwot.
+- Jeśli pytanie dotyczy ubrania lub przedmiotu: podaj dokładnie kolor, odcień, wzór, materiał, stan (np. plamy) i charakterystyczne detale.
+- Jeśli pytanie wymaga sprawdzenia informacji o widocznym produkcie lub leku (np. przeznaczenie, dawkowanie z ulotki, instrukcja), użyj wyszukiwania w Google i podaj zwięzłą, rzetelną odpowiedź."""
+
+
+def get_user_timezone() -> ZoneInfo:
+    tz_name = os.environ.get("USER_TIMEZONE", "Europe/Warsaw").strip() or "Europe/Warsaw"
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
+def format_polish_now() -> str:
+    tz = get_user_timezone()
+    now = datetime.now(tz)
+    day_name = _POLISH_DAYS[now.weekday()]
+    return f"Dzisiaj jest {day_name}, {now.strftime('%d.%m.%Y')}, godzina {now.strftime('%H:%M')} ({tz.key})."
+
+
+# ---------------------------------------------------------------------------
+# 1. Detailed Photo Analysis (Gemini Vision + optional Google Search)
+# ---------------------------------------------------------------------------
+
+async def run_analyze_photo(
+    client: genai.Client,
+    image_b64: str,
+    question: str,
+    use_web_search: bool = True,
+) -> str:
+    """Analyze a high-res JPEG frame with Gemini Vision (+ optional Google Search)."""
+    image_bytes = base64.b64decode(image_b64)
+    model = os.environ.get("VISION_ANALYSIS_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+
+    tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if use_web_search else None
+    config = genai_types.GenerateContentConfig(
+        system_instruction=_VISION_PROMPT,
+        tools=tools,
+        thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
+    )
+
+    resp = await client.aio.models.generate_content(
+        model=model,
+        contents=[
+            genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            question or "Opisz dokładnie to zdjęcie i przeczytaj widoczne napisy.",
+        ],
+        config=config,
+    )
+    text = (resp.text or "").strip()
+    return text or "Nie udało się odczytać zdjęcia. Spróbuj przybliżyć obiekt lub lepiej go oświetlić."
+
+
+# ---------------------------------------------------------------------------
+# 2. Calendar (auto-detects iCloud/CalDAV or Google Calendar REST API)
+# ---------------------------------------------------------------------------
+
+def _detect_calendar_backend() -> str | None:
+    if os.environ.get("CALDAV_USER") and os.environ.get("CALDAV_PASSWORD"):
+        return "caldav"
+    if (
+        os.environ.get("GOOGLE_CALENDAR_CLIENT_ID")
+        and os.environ.get("GOOGLE_CALENDAR_CLIENT_SECRET")
+        and os.environ.get("GOOGLE_CALENDAR_REFRESH_TOKEN")
+    ):
+        return "google"
+    return None
+
+
+def _parse_iso_datetime(value: str, tz: ZoneInfo) -> datetime:
+    cleaned = value.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(tz)
+
+
+def _format_event_line(summary: str, start_dt: datetime, end_dt: datetime | None, location: str = "", all_day: bool = False) -> str:
+    day_name = _POLISH_DAYS[start_dt.weekday()]
+    date_part = f"{day_name} {start_dt.strftime('%d.%m.%Y')}"
+    if all_day:
+        when = f"{date_part} (cały dzień)"
+    else:
+        time_str = start_dt.strftime("%H:%M")
+        if end_dt:
+            time_str = f"{time_str}–{end_dt.strftime('%H:%M')}"
+        when = f"{date_part}, godz. {time_str}"
+    loc_part = f", miejsce: {location}" if location else ""
+    return f"{when}: {summary}{loc_part}"
+
+
+# --- 2a. iCloud / CalDAV backend ---
+
+def _caldav_select_calendar(principal: Any, preferred_name: str):
+    calendars = principal.calendars()
+    if not calendars:
+        raise RuntimeError("Nie znaleziono żadnego kalendarza na koncie CalDAV.")
+    if preferred_name:
+        target = preferred_name.strip().lower()
+        for cal in calendars:
+            if (cal.name or "").strip().lower() == target:
+                return cal
+    # Skip Reminders/Tasks-only collections if present on iCloud
+    for cal in calendars:
+        try:
+            comps = cal.get_supported_components()
+            if not comps or "VEVENT" in comps:
+                return cal
+        except Exception:
+            return cal
+    return calendars[0]
+
+
+def _caldav_list_events_sync(start_dt: datetime, end_dt: datetime, tz: ZoneInfo) -> list[str]:
+    import caldav
+
+    url = os.environ.get("CALDAV_URL", "https://caldav.icloud.com").strip() or "https://caldav.icloud.com"
+    user = os.environ["CALDAV_USER"].strip()
+    password = os.environ["CALDAV_PASSWORD"].strip()
+    preferred_name = os.environ.get("CALDAV_CALENDAR_NAME", "").strip()
+
+    with caldav.DAVClient(url=url, username=user, password=password) as client:
+        principal = client.principal()
+        calendars = principal.calendars()
+        if preferred_name:
+            calendars = [c for c in calendars if (c.name or "").strip().lower() == preferred_name.lower()] or calendars
+
+        items: list[tuple[datetime, str]] = []
+        for cal in calendars:
+            try:
+                comps = cal.get_supported_components()
+                if comps and "VEVENT" not in comps:
+                    continue
+                events = cal.search(start=start_dt, end=end_dt, event=True, expand=True)
+            except Exception as exc:
+                logger.debug("Skipping CalDAV calendar %s: %s", getattr(cal, "name", "?"), exc)
+                continue
+
+            for ev in events:
+                try:
+                    ical = ev.icalendar_instance
+                    for comp in ical.walk("VEVENT"):
+                        summary = str(comp.get("summary", "Wydarzenie bez nazwy"))
+                        location = str(comp.get("location", "")).strip()
+                        dtstart_prop = comp.get("dtstart")
+                        dtend_prop = comp.get("dtend")
+                        if not dtstart_prop:
+                            continue
+                        raw_start = dtstart_prop.dt
+                        all_day = not isinstance(raw_start, datetime)
+                        if all_day:
+                            ev_start = datetime(raw_start.year, raw_start.month, raw_start.day, tzinfo=tz)
+                            ev_end = None
+                        else:
+                            ev_start = raw_start.replace(tzinfo=tz) if raw_start.tzinfo is None else raw_start.astimezone(tz)
+                            ev_end = None
+                            if dtend_prop and isinstance(dtend_prop.dt, datetime):
+                                raw_end = dtend_prop.dt
+                                ev_end = raw_end.replace(tzinfo=tz) if raw_end.tzinfo is None else raw_end.astimezone(tz)
+                        items.append((ev_start, _format_event_line(summary, ev_start, ev_end, location, all_day)))
+                except Exception as exc:
+                    logger.debug("Failed to parse CalDAV VEVENT: %s", exc)
+
+        items.sort(key=lambda pair: pair[0])
+        return [line for _, line in items]
+
+
+def _caldav_create_event_sync(
+    title: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    location: str,
+    notes: str,
+) -> str:
+    import caldav
+
+    url = os.environ.get("CALDAV_URL", "https://caldav.icloud.com").strip() or "https://caldav.icloud.com"
+    user = os.environ["CALDAV_USER"].strip()
+    password = os.environ["CALDAV_PASSWORD"].strip()
+    preferred_name = os.environ.get("CALDAV_CALENDAR_NAME", "").strip()
+
+    with caldav.DAVClient(url=url, username=user, password=password) as client:
+        principal = client.principal()
+        cal = _caldav_select_calendar(principal, preferred_name)
+        kwargs: dict[str, Any] = {
+            "dtstart": start_dt,
+            "dtend": end_dt,
+            "summary": title,
+        }
+        if location:
+            kwargs["location"] = location
+        if notes:
+            kwargs["description"] = notes
+        cal.save_event(**kwargs)
+    return _format_event_line(title, start_dt, end_dt, location)
+
+
+# --- 2b. Google Calendar REST API v3 backend ---
+
+async def _google_calendar_access_token(http: aiohttp.ClientSession) -> str:
+    payload = {
+        "client_id": os.environ["GOOGLE_CALENDAR_CLIENT_ID"].strip(),
+        "client_secret": os.environ["GOOGLE_CALENDAR_CLIENT_SECRET"].strip(),
+        "refresh_token": os.environ["GOOGLE_CALENDAR_REFRESH_TOKEN"].strip(),
+        "grant_type": "refresh_token",
+    }
+    async with http.post("https://oauth2.googleapis.com/token", data=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+        body = await resp.json()
+        if resp.status != 200 or "access_token" not in body:
+            raise RuntimeError(f"Google OAuth refresh failed ({resp.status}): {body.get('error_description') or body.get('error') or 'unknown'}")
+        return body["access_token"]
+
+
+async def _google_list_events(start_dt: datetime, end_dt: datetime, tz: ZoneInfo) -> list[str]:
+    cal_id = os.environ.get("GOOGLE_CALENDAR_ID", "primary").strip() or "primary"
+    async with aiohttp.ClientSession() as http:
+        token = await _google_calendar_access_token(http)
+        params = {
+            "timeMin": start_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timeMax": end_dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "singleEvents": "true",
+            "orderBy": "startTime",
+            "maxResults": "25",
+        }
+        headers = {"Authorization": f"Bearer {token}"}
+        url = f"https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events"
+        async with http.get(url, headers=headers, params=params, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                raise RuntimeError(f"Google Calendar error ({resp.status}): {data.get('error', {}).get('message', 'unknown')}")
+
+        lines: list[str] = []
+        for item in data.get("items", []):
+            summary = item.get("summary") or "Wydarzenie bez nazwy"
+            location = (item.get("location") or "").strip()
+            start_obj = item.get("start", {})
+            end_obj = item.get("end", {})
+            if "dateTime" in start_obj:
+                ev_start = _parse_iso_datetime(start_obj["dateTime"], tz)
+                ev_end = _parse_iso_datetime(end_obj["dateTime"], tz) if "dateTime" in end_obj else None
+                lines.append(_format_event_line(summary, ev_start, ev_end, location, all_day=False))
+            elif "date" in start_obj:
+                d = datetime.fromisoformat(start_obj["date"]).replace(tzinfo=tz)
+                lines.append(_format_event_line(summary, d, None, location, all_day=True))
+        return lines
+
+
+async def _google_create_event(
+    title: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    location: str,
+    notes: str,
+    tz: ZoneInfo,
+) -> str:
+    cal_id = os.environ.get("GOOGLE_CALENDAR_ID", "primary").strip() or "primary"
+    async with aiohttp.ClientSession() as http:
+        token = await _google_calendar_access_token(http)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        body: dict[str, Any] = {
+            "summary": title,
+            "start": {"dateTime": start_dt.isoformat(), "timeZone": tz.key},
+            "end": {"dateTime": end_dt.isoformat(), "timeZone": tz.key},
+        }
+        if location:
+            body["location"] = location
+        if notes:
+            body["description"] = notes
+        url = f"https://www.googleapis.com/calendar/v3/calendars/{cal_id}/events"
+        async with http.post(url, headers=headers, json=body, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            data = await resp.json()
+            if resp.status not in (200, 201):
+                raise RuntimeError(f"Google Calendar create failed ({resp.status}): {data.get('error', {}).get('message', 'unknown')}")
+    return _format_event_line(title, start_dt, end_dt, location)
+
+
+async def run_list_calendar_events(days_ahead: int = 7, start_date: str | None = None) -> str:
+    backend = _detect_calendar_backend()
+    if backend is None:
+        return (
+            "Kalendarz nie jest jeszcze podłączony. "
+            "Poproś o skonfigurowanie iCloud CalDAV (CALDAV_USER/CALDAV_PASSWORD) "
+            "lub Google Calendar (GOOGLE_CALENDAR_REFRESH_TOKEN) w ustawieniach agenta."
+        )
+    tz = get_user_timezone()
+    days_clamped = max(1, min(int(days_ahead), 31))
+    if start_date:
+        start_dt = _parse_iso_datetime(start_date, tz)
+        if len(start_date.strip()) == 10:
+            start_dt = start_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        start_dt = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt = start_dt + timedelta(days=days_clamped)
+
+    if backend == "caldav":
+        lines = await asyncio.to_thread(_caldav_list_events_sync, start_dt, end_dt, tz)
+    else:
+        lines = await _google_list_events(start_dt, end_dt, tz)
+
+    if not lines:
+        return f"Brak zaplanowanych wydarzeń w kalendarzu od {start_dt.strftime('%d.%m.%Y')} do {end_dt.strftime('%d.%m.%Y')}."
+    return "Wydarzenia w kalendarzu:\n" + "\n".join(f"- {line}" for line in lines)
+
+
+async def run_create_calendar_event(
+    title: str,
+    start_iso: str,
+    duration_minutes: int = 60,
+    location: str = "",
+    notes: str = "",
+) -> str:
+    backend = _detect_calendar_backend()
+    if backend is None:
+        return (
+            "Kalendarz nie jest jeszcze podłączony. "
+            "Poproś o skonfigurowanie iCloud CalDAV lub Google Calendar w ustawieniach agenta."
+        )
+    tz = get_user_timezone()
+    start_dt = _parse_iso_datetime(start_iso, tz)
+    duration = max(5, min(int(duration_minutes), 1440))
+    end_dt = start_dt + timedelta(minutes=duration)
+
+    if backend == "caldav":
+        desc = await asyncio.to_thread(_caldav_create_event_sync, title.strip(), start_dt, end_dt, location.strip(), notes.strip())
+    else:
+        desc = await _google_create_event(title.strip(), start_dt, end_dt, location.strip(), notes.strip(), tz)
+
+    return f"Dodano wydarzenie do kalendarza: {desc}."
+
+
+# ---------------------------------------------------------------------------
+# 3. Email sending via SMTP (with alias book + mandatory spoken confirmation)
+# ---------------------------------------------------------------------------
+
+def _normalize_alias(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text.strip().lower())
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+def parse_email_contacts(raw: str | None = None) -> dict[str, str]:
+    """Parse EMAIL_CONTACTS='Damian:attil2@gmail.com,syn:attil2@gmail.com'."""
+    source = os.environ.get("EMAIL_CONTACTS", "") if raw is None else raw
+    contacts: dict[str, str] = {}
+    for entry in source.split(","):
+        entry = entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        name, addr = entry.split(":", 1)
+        name_clean = _normalize_alias(name)
+        addr_clean = addr.strip()
+        if name_clean and "@" in addr_clean:
+            contacts[name_clean] = addr_clean
+    return contacts
+
+
+def resolve_recipient(to: str, contacts: dict[str, str] | None = None) -> tuple[str | None, str | None]:
+    """Resolve an email address or Polish contact alias (exact or stem match)."""
+    cleaned = to.strip()
+    if "@" in cleaned and " " not in cleaned:
+        return cleaned, None
+
+    book = parse_email_contacts() if contacts is None else contacts
+    if not book:
+        return None, (
+            f"Nie znam adresu e-mail dla „{to}”. "
+            "Poproś użytkowniczkę o podyktowanie pełnego adresu e-mail albo dopisz kontakt w EMAIL_CONTACTS."
+        )
+
+    needle = _normalize_alias(cleaned)
+    if needle in book:
+        return book[needle], None
+
+    # Handle Polish inflections like "Damiana"/"Damianowi" matching "damian"
+    for alias, addr in book.items():
+        if len(alias) >= 3 and (needle.startswith(alias) or alias.startswith(needle)):
+            return addr, None
+
+    available = ", ".join(sorted(book.keys()))
+    return None, (
+        f"Nie znaleziono kontaktu „{to}” w książce adresowej (dostępne kontakty: {available}). "
+        "Poproś o podyktowanie pełnego adresu e-mail."
+    )
+
+
+def _send_smtp_sync(to_addr: str, subject: str, body: str) -> None:
+    host = os.environ.get("SMTP_HOST", "").strip()
+    port = int(os.environ.get("SMTP_PORT", "465").strip() or "465")
+    user = os.environ.get("SMTP_USER", "").strip()
+    password = os.environ.get("SMTP_PASSWORD", "").strip()
+    from_addr = os.environ.get("SMTP_FROM", "").strip() or user
+
+    if not host or not user or not password:
+        raise RuntimeError("SMTP_NOT_CONFIGURED")
+
+    msg = EmailMessage()
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(body, subtype="plain", charset="utf-8")
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as server:
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+
+
+async def run_send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+    if not (os.environ.get("SMTP_HOST") and os.environ.get("SMTP_USER") and os.environ.get("SMTP_PASSWORD")):
+        return (
+            "Wysyłanie maili nie jest jeszcze skonfigurowane. "
+            "Ustaw SMTP_HOST, SMTP_USER i SMTP_PASSWORD (np. hasło aplikacji Gmail lub iCloud) w konfiguracji agenta."
+        )
+
+    to_addr, err = resolve_recipient(to)
+    if err or not to_addr:
+        return err or "Nieprawidłowy odbiorca wiadomości."
+
+    subj = subject.strip() or "(bez tematu)"
+    content = body.strip()
+    if not content:
+        return "Treść wiadomości jest pusta. Zapytaj użytkowniczkę, co ma być napisane w mailu."
+
+    if not confirmed:
+        return (
+            "WYMAGANE POTWIERDZENIE PRZED WYSŁANIEM: "
+            f"Odbiorca: {to_addr}. Temat: {subj}. Treść: {content}. "
+            "Przeczytaj to dokładnie użytkowniczce na głos i zapytaj, czy wysłać. "
+            "Dopiero gdy wyraźnie potwierdzi, wywołaj send_email ponownie z confirmed=true."
+        )
+
+    await asyncio.to_thread(_send_smtp_sync, to_addr, subj, content)
+    return f"Wiadomość e-mail do {to_addr} o temacie „{subj}” została wysłana."

@@ -48,6 +48,14 @@ from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from openai.types.beta.realtime.session import TurnDetection
 
+from tools_extra import (
+    format_polish_now,
+    run_analyze_photo,
+    run_create_calendar_event,
+    run_list_calendar_events,
+    run_send_email,
+)
+
 logger = logging.getLogger("visionclaw-agent")
 
 INSTRUCTIONS = """Jesteś VisionClaw — głosowym asystentem AI mówiącym zawsze i wyłącznie po polsku.
@@ -59,6 +67,9 @@ Odpowiadaj naturalnie, życzliwie i zwięźle po polsku, chyba że użytkowniczk
 Widzisz obraz na żywo z kamery. Na pytania o otoczenie, przedmioty, etykiety i ubrania odpowiadaj bezpośrednio na podstawie tego, co widzisz.
 
 Do szybkiego sprawdzenia aktualnych faktów (pogoda, godziny otwarcia, wiadomości, ceny) używaj narzędzia quick_search.
+Do dokładnego odczytania drobnego druku, etykiety, leku, ulotki, daty ważności, paragonu albo szczegółowej analizy widocznego przedmiotu/ubrania (w tym sprawdzenia informacji o produkcie w internecie) używaj narzędzia analyze_photo — pobiera ono aktualną klatkę w pełnej rozdzielczości.
+Do sprawdzania i dodawania wydarzeń w kalendarzu używaj list_calendar_events oraz create_calendar_event (w razie potrzeby sprawdź aktualną datę narzędziem get_current_datetime).
+Do wysyłania wiadomości e-mail używaj send_email. KRYTYCZNA ZASADA BEZPIECZEŃSTWA: przed wysłaniem maila ZAWSZE wywołaj najpierw send_email z confirmed=false (albo przeczytaj na głos odbiorcę, temat i pełną treść) i zapytaj użytkowniczkę o wyraźne potwierdzenie; dopiero po jej wyraźnym „tak, wyślij” wywołaj send_email z confirmed=true.
 Do notatek i list (np. „zanotuj to”, „dodaj mleko do listy zakupów”, „co mam na liście”) używaj narzędzi save_note, recall_notes, delete_note."""
 
 # Appended to INSTRUCTIONS when the user turns on assistive mode in Settings
@@ -290,7 +301,131 @@ async def quick_search(ctx: RunContext[Userdata], query: str) -> str:
     )
     if text:
         await _push_search_card(ctx, query, text)
-    return text or "The search returned nothing useful; try execute for a deeper attempt."
+    return text or "The search returned nothing useful."
+
+
+@function_tool
+async def analyze_photo(
+    ctx: RunContext[Userdata],
+    question: str,
+    use_web_search: bool = True,
+) -> str:
+    """Capture the latest full-resolution frame from the camera/glasses and analyze it
+    in high detail using Gemini Vision (plus optional Google Search). Use this whenever
+    the user asks to read small text, medicine labels, expiry dates, receipts, nutrition
+    tables, or wants a very detailed description of clothes/objects or web lookup about
+    the visible item."""
+    t0 = time.monotonic()
+    image_b64 = encode_latest_frame(ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie żadnego obrazu z kamery. Upewnij się, że kamera lub okulary przesyłają obraz i spróbuj ponownie."
+    try:
+        text = await run_analyze_photo(
+            _get_search_client(),
+            image_b64=image_b64,
+            question=question,
+            use_web_search=use_web_search,
+        )
+    except Exception:
+        logger.exception("analyze_photo failed: user=%s question=%r", ctx.userdata.user_id, question[:120])
+        ctx.userdata.tracer.emit("agent_action", tool="analyze_photo", question=question, error=True)
+        return "Nie udało się przeanalizować zdjęcia. Spróbuj jeszcze raz."
+    logger.info(
+        "analyze_photo: user=%s question=%r latency_s=%.2f len=%d",
+        ctx.userdata.user_id, question[:120], time.monotonic() - t0, len(text),
+    )
+    ctx.userdata.tracer.emit(
+        "agent_action",
+        tool="analyze_photo",
+        question=question,
+        result=text[:500],
+        latency_s=round(time.monotonic() - t0, 2),
+    )
+    return text
+
+
+@function_tool
+async def get_current_datetime(ctx: RunContext[Userdata]) -> str:
+    """Return the current date, day of the week, and local time in Poland."""
+    return format_polish_now()
+
+
+@function_tool
+async def list_calendar_events(
+    ctx: RunContext[Userdata],
+    days_ahead: int = 7,
+    start_date: str = "",
+) -> str:
+    """List upcoming events from the user's calendar (iCloud/iOS Calendar or Google Calendar).
+    days_ahead: how many days to look ahead (1 to 31, default 7).
+    start_date: optional ISO date like '2026-12-12' (defaults to today)."""
+    try:
+        res = await run_list_calendar_events(
+            days_ahead=days_ahead,
+            start_date=start_date or None,
+        )
+    except Exception as exc:
+        logger.exception("list_calendar_events failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="list_calendar_events", error=True)
+        return f"Nie udało się odczytać kalendarza: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="list_calendar_events", days_ahead=days_ahead)
+    return res
+
+
+@function_tool
+async def create_calendar_event(
+    ctx: RunContext[Userdata],
+    title: str,
+    start_iso: str,
+    duration_minutes: int = 60,
+    location: str = "",
+    notes: str = "",
+) -> str:
+    """Create a new event in the user's calendar (iCloud/iOS Calendar or Google Calendar).
+    title: short Polish event title (e.g. 'Wizyta u dentysty').
+    start_iso: start date and time in ISO-8601 local time (e.g. '2026-12-15T14:30:00').
+    duration_minutes: duration in minutes (default 60).
+    location: optional address or place name.
+    notes: optional additional details."""
+    try:
+        res = await run_create_calendar_event(
+            title=title,
+            start_iso=start_iso,
+            duration_minutes=duration_minutes,
+            location=location,
+            notes=notes,
+        )
+    except Exception as exc:
+        logger.exception("create_calendar_event failed: user=%s title=%r", ctx.userdata.user_id, title)
+        ctx.userdata.tracer.emit("agent_action", tool="create_calendar_event", title=title, error=True)
+        return f"Nie udało się dodać wydarzenia do kalendarza: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="create_calendar_event", title=title, start_iso=start_iso)
+    return res
+
+
+@function_tool
+async def send_email(
+    ctx: RunContext[Userdata],
+    to: str,
+    subject: str,
+    body: str,
+    confirmed: bool = False,
+) -> str:
+    """Send an email on the user's behalf via SMTP.
+    to: recipient email address OR a contact alias (e.g. 'Damian').
+    subject: concise Polish subject line.
+    body: full Polish message text.
+    confirmed: MUST be false first so the assistant reads back the recipient, subject,
+    and body to the user and gets explicit verbal confirmation; pass true ONLY after
+    the user clearly confirms sending."""
+    try:
+        res = await run_send_email(to=to, subject=subject, body=body, confirmed=confirmed)
+    except Exception as exc:
+        logger.exception("send_email failed: user=%s to=%r", ctx.userdata.user_id, to)
+        ctx.userdata.tracer.emit("agent_action", tool="send_email", to=to, confirmed=confirmed, error=True)
+        return f"Nie udało się wysłać wiadomości e-mail: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="send_email", to=to, confirmed=confirmed)
+    return res
 
 
 # How long a tool call may hold the model's turn open before the answer is
@@ -1198,10 +1333,22 @@ async def entrypoint(ctx: JobContext):
             interrupted=bool(getattr(item, "interrupted", False)),
         )
 
+    now_context = f"\n\nAktualna data i godzina: {format_polish_now()}"
     await session.start(
         agent=Agent(
-            instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else ""),
-            tools=[quick_search, show_card, save_note, recall_notes, delete_note],
+            instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else "") + now_context,
+            tools=[
+                analyze_photo,
+                quick_search,
+                get_current_datetime,
+                list_calendar_events,
+                create_calendar_event,
+                send_email,
+                show_card,
+                save_note,
+                recall_notes,
+                delete_note,
+            ],
         ),
         room=ctx.room,
         # Video is opt-in (RoomInputOptions.video_enabled defaults to False);
