@@ -207,7 +207,7 @@ class LiveKitSessionViewModel(
 
     // MARK: Glasses feed (DAT stream -> LiveKit bridge)
 
-    private val glassesSelector: DeviceSelector = AutoDeviceSelector()
+    private val glassesSelector: DeviceSelector by lazy { AutoDeviceSelector() }
     private var glassesSession: DeviceSession? = null
     private var glassesCamera: Camera? = null
     private var glassesStream: Stream? = null

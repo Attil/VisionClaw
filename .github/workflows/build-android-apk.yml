@@ -31,12 +31,12 @@ jobs:
           cp samples/CameraAccessAndroid/app/src/main/java/com/meta/wearable/dat/externalsampleapps/cameraaccess/Secrets.kt.example \
              samples/CameraAccessAndroid/app/src/main/java/com/meta/wearable/dat/externalsampleapps/cameraaccess/Secrets.kt
 
-      - name: Build release APK
+      - name: Build debug APK
         working-directory: samples/CameraAccessAndroid
         run: |
           chmod +x gradlew
           set -o pipefail
-          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log || {
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log || {
             echo "=== EXTRACTING ERRORS ==="
             grep -E "(^e: |Unresolved reference|Argument type mismatch|No value passed|Could not |FAILURE:|^\* What went wrong:|> Task .* FAILED)" /tmp/gradle-build.log | head -n 40 | while IFS= read -r line; do
               echo "::error::$line"
@@ -48,5 +48,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: VisionClaw-Android-APK
-          path: samples/CameraAccessAndroid/app/build/outputs/apk/release/app-release.apk
+          path: samples/CameraAccessAndroid/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
