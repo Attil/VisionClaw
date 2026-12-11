@@ -515,6 +515,11 @@ export function registerConnectRoutes(
       res.status(401).json({ error: { message: "invalid or missing gateway token" } });
       return;
     }
+    const anthropicKey = process.env.ANTHROPIC_API_KEY;
+    if (!anthropicKey || anthropicKey === "unused" || anthropicKey.startsWith("sk-ant-...")) {
+      res.json({ apps: [] });
+      return;
+    }
     try {
       const { vaultId } = await ensureUser(userId);
       const credentialByUrl = new Map<string, string>();
