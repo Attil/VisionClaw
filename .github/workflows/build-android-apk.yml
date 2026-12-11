@@ -4,6 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
+    paths:
+      - 'samples/CameraAccessAndroid/**'
+      - '.github/workflows/build-android-apk.yml'
 
 permissions:
   contents: read
@@ -30,11 +33,16 @@ jobs:
 
       - name: Build release APK
         working-directory: samples/CameraAccessAndroid
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log || {
+            echo "=== EXTRACTING ERRORS ==="
+            grep -E "(^e: |Unresolved reference|Argument type mismatch|No value passed|Could not |FAILURE:|^\* What went wrong:|> Task .* FAILED)" /tmp/gradle-build.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: Upload VisionClaw.apk artifact
         uses: actions/upload-artifact@v4
