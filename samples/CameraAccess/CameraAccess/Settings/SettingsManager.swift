@@ -12,11 +12,11 @@ enum AgentBackend: String, CaseIterable {
 
 /// Which realtime model answers. The choice travels to the agent worker as
 /// room-token metadata; the phone never talks to either provider directly.
-// OpenAI is the default engine. The picker renders allCases in declaration
+// Gemini is the default engine. The picker renders allCases in declaration
 // order, so listing it first also makes it the left-hand segment.
 enum IntelligenceEngine: String, CaseIterable {
-  case openai = "openai"
   case gemini = "gemini"
+  case openai = "openai"
 
   static let defaultsKey = "intelligenceEngine"
 
