@@ -91,6 +91,8 @@
 	<string>This app needs access to save photos captured from your glasses.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>This app reads and adds calendar events so the assistant can answer questions about your schedule and create events when you ask.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>This app looks up email addresses in your contacts when you ask the assistant to send an email by name.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>This app creates reminders when you ask the assistant to remind you about something.</string>
 	<key>NSAppTransportSecurity</key>

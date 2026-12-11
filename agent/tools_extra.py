@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import smtplib
@@ -57,6 +58,35 @@ def format_polish_now() -> str:
     now = datetime.now(tz)
     day_name = _POLISH_DAYS[now.weekday()]
     return f"Dzisiaj jest {day_name}, {now.strftime('%d.%m.%Y')}, godzina {now.strftime('%H:%M')} ({tz.key})."
+
+
+async def _call_device_rpc(
+    room: Any,
+    participant_identity: str | None,
+    method: str,
+    payload: dict[str, Any],
+    timeout: float = 12.0,
+) -> dict[str, Any] | None:
+    """Invoke a LiveKit RPC method registered on the user's phone (e.g. iOS EventKit / Contacts).
+    Returns parsed JSON dict on response, or None if the connected client does not expose the method."""
+    if room is None or not participant_identity:
+        return None
+    local_participant = getattr(room, "local_participant", None)
+    perform_rpc = getattr(local_participant, "perform_rpc", None)
+    if perform_rpc is None:
+        return None
+    try:
+        raw = await perform_rpc(
+            destination_identity=participant_identity,
+            method=method,
+            payload=json.dumps(payload, ensure_ascii=False),
+            response_timeout=timeout,
+        )
+        parsed = json.loads(raw) if raw else {}
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as exc:
+        logger.info("Device RPC %s unavailable/failed (%s); falling back if configured", method, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -317,16 +347,51 @@ async def _google_create_event(
     return _format_event_line(title, start_dt, end_dt, location)
 
 
-async def run_list_calendar_events(days_ahead: int = 7, start_date: str | None = None) -> str:
+async def run_list_calendar_events(
+    days_ahead: int = 7,
+    start_date: str | None = None,
+    room: Any = None,
+    participant_identity: str | None = None,
+) -> str:
+    tz = get_user_timezone()
+    days_clamped = max(1, min(int(days_ahead), 31))
+
+    # 1. Prefer native phone Calendar (iOS EventKit via LiveKit RPC: sees iCloud + Google + Exchange)
+    rpc_res = await _call_device_rpc(
+        room,
+        participant_identity,
+        "calendar.list",
+        {"days_ahead": days_clamped, "start_date": start_date or ""},
+    )
+    if rpc_res is not None:
+        if not rpc_res.get("ok"):
+            return str(rpc_res.get("error") or "Nie udało się odczytać kalendarza z iPhone'a.")
+        raw_events = rpc_res.get("events") or []
+        if not raw_events:
+            return f"Brak zaplanowanych wydarzeń w kalendarzu na najbliższe {days_clamped} dni."
+        lines: list[str] = []
+        for ev in raw_events:
+            title = str(ev.get("title") or "Wydarzenie bez nazwy")
+            location = str(ev.get("location") or "").strip()
+            all_day = bool(ev.get("all_day"))
+            start_raw = str(ev.get("start") or "")
+            end_raw = str(ev.get("end") or "")
+            if start_raw:
+                ev_start = _parse_iso_datetime(start_raw, tz)
+                ev_end = _parse_iso_datetime(end_raw, tz) if (end_raw and not all_day) else None
+                lines.append(_format_event_line(title, ev_start, ev_end, location, all_day=all_day))
+            else:
+                lines.append(title)
+        return "Wydarzenia w kalendarzu:\n" + "\n".join(f"- {line}" for line in lines)
+
+    # 2. Fallback to server-side CalDAV (iCloud) or Google Calendar REST API
     backend = _detect_calendar_backend()
     if backend is None:
         return (
             "Kalendarz nie jest jeszcze podłączony. "
-            "Poproś o skonfigurowanie iCloud CalDAV (CALDAV_USER/CALDAV_PASSWORD) "
-            "lub Google Calendar (GOOGLE_CALENDAR_REFRESH_TOKEN) w ustawieniach agenta."
+            "Na iPhonie aplikacja odczyta kalendarz bezpośrednio z telefonu (po przyznaniu uprawnień), "
+            "a dla innych urządzeń możesz skonfigurować iCloud CalDAV lub Google Calendar w ustawieniach agenta."
         )
-    tz = get_user_timezone()
-    days_clamped = max(1, min(int(days_ahead), 31))
     if start_date:
         start_dt = _parse_iso_datetime(start_date, tz)
         if len(start_date.strip()) == 10:
@@ -351,17 +416,43 @@ async def run_create_calendar_event(
     duration_minutes: int = 60,
     location: str = "",
     notes: str = "",
+    room: Any = None,
+    participant_identity: str | None = None,
 ) -> str:
-    backend = _detect_calendar_backend()
-    if backend is None:
-        return (
-            "Kalendarz nie jest jeszcze podłączony. "
-            "Poproś o skonfigurowanie iCloud CalDAV lub Google Calendar w ustawieniach agenta."
-        )
     tz = get_user_timezone()
     start_dt = _parse_iso_datetime(start_iso, tz)
     duration = max(5, min(int(duration_minutes), 1440))
     end_dt = start_dt + timedelta(minutes=duration)
+
+    # 1. Prefer native phone Calendar (iOS EventKit via LiveKit RPC)
+    rpc_res = await _call_device_rpc(
+        room,
+        participant_identity,
+        "calendar.create",
+        {
+            "title": title.strip(),
+            "start_iso": start_dt.isoformat(),
+            "duration_minutes": duration,
+            "location": location.strip(),
+            "notes": notes.strip(),
+        },
+    )
+    if rpc_res is not None:
+        if not rpc_res.get("ok"):
+            return str(rpc_res.get("error") or "Nie udało się zapisać wydarzenia w kalendarzu iPhone'a.")
+        cal_name = str(rpc_res.get("calendar") or "").strip()
+        cal_note = f" (kalendarz: {cal_name})" if cal_name else ""
+        desc = _format_event_line(title.strip(), start_dt, end_dt, location.strip())
+        return f"Dodano wydarzenie do kalendarza na iPhonie{cal_note}: {desc}."
+
+    # 2. Fallback to server-side CalDAV or Google Calendar
+    backend = _detect_calendar_backend()
+    if backend is None:
+        return (
+            "Kalendarz nie jest jeszcze podłączony. "
+            "Na iPhonie aplikacja zapisuje wydarzenia bezpośrednio do lokalnego Kalendarza, "
+            "a dla innych urządzeń skonfiguruj iCloud CalDAV lub Google Calendar."
+        )
 
     if backend == "caldav":
         desc = await asyncio.to_thread(_caldav_create_event_sync, title.strip(), start_dt, end_dt, location.strip(), notes.strip())
@@ -454,7 +545,14 @@ def _send_smtp_sync(to_addr: str, subject: str, body: str) -> None:
             server.send_message(msg)
 
 
-async def run_send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+async def run_send_email(
+    to: str,
+    subject: str,
+    body: str,
+    confirmed: bool = False,
+    room: Any = None,
+    participant_identity: str | None = None,
+) -> str:
     if not (os.environ.get("SMTP_HOST") and os.environ.get("SMTP_USER") and os.environ.get("SMTP_PASSWORD")):
         return (
             "Wysyłanie maili nie jest jeszcze skonfigurowane. "
@@ -462,6 +560,29 @@ async def run_send_email(to: str, subject: str, body: str, confirmed: bool = Fal
         )
 
     to_addr, err = resolve_recipient(to)
+    if not to_addr:
+        # Try native iOS Contacts lookup over LiveKit RPC before asking user to spell the email
+        rpc_res = await _call_device_rpc(
+            room,
+            participant_identity,
+            "contacts.lookup",
+            {"query": to.strip()},
+        )
+        if rpc_res is not None:
+            if not rpc_res.get("ok"):
+                return str(rpc_res.get("error") or err or "Nie udało się odczytać kontaktów z iPhone'a.")
+            matches = rpc_res.get("matches") or []
+            unique_emails = list(dict.fromkeys(m.get("email", "") for m in matches if m.get("email")))
+            if len(unique_emails) == 1:
+                to_addr = unique_emails[0]
+                err = None
+            elif len(unique_emails) > 1:
+                options = "; ".join(f"{m.get('name')} ({m.get('email')})" for m in matches[:5])
+                return (
+                    f"Znaleziono kilka kontaktów pasujących do „{to}”: {options}. "
+                    "Zapytaj użytkowniczkę, na który dokładnie adres wysłać wiadomość."
+                )
+
     if err or not to_addr:
         return err or "Nieprawidłowy odbiorca wiadomości."
 

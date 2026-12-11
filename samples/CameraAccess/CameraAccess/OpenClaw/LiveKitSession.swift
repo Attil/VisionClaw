@@ -1,4 +1,6 @@
 import AVFoundation
+import Contacts
+import EventKit
 import Foundation
 import LiveKit
 import SwiftUI
@@ -418,6 +420,7 @@ final class LiveKitSession: NSObject, ObservableObject {
       }
       registerCaptionHandler()
       registerCardHandler()
+      registerDeviceToolsRpcHandlers()
       state = .connected
       resetZoom()
       refreshAgentStatus()
@@ -576,6 +579,24 @@ final class LiveKitSession: NSObject, ObservableObject {
       try? await room.registerTextStreamHandler(for: "vc.ui") { [weak self] reader, _ in
         let json = try await reader.readAll()
         await self?.handleCardJSON(json)
+      }
+    }
+  }
+
+  /// Registers LiveKit RPC methods so the cloud voice agent can read/create events
+  /// in the user's native iOS Calendar (iCloud, Google, Exchange -- all via EventKit)
+  /// and look up recipient emails in iOS Contacts without storing passwords on the server.
+  private func registerDeviceToolsRpcHandlers() {
+    Task { [weak self] in
+      guard let room = self?.room else { return }
+      try? await room.registerRpcMethod("calendar.list") { data in
+        await DeviceToolsBridge.listCalendarEvents(payload: data.payload)
+      }
+      try? await room.registerRpcMethod("calendar.create") { data in
+        await DeviceToolsBridge.createCalendarEvent(payload: data.payload)
+      }
+      try? await room.registerRpcMethod("contacts.lookup") { data in
+        await DeviceToolsBridge.lookupContacts(payload: data.payload)
       }
     }
   }
@@ -773,5 +794,197 @@ final class LatestFrameGrabber: VideoRenderer {
     let context = CIContext()
     guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return nil }
     return UIImage(cgImage: cgImage)
+  }
+}
+
+/// Native iOS EventKit + Contacts bridge invoked over LiveKit RPC by the voice agent.
+enum DeviceToolsBridge {
+  private static func jsonString(_ object: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+          let text = String(data: data, encoding: .utf8) else {
+      return "{\"ok\":false,\"error\":\"serialization_failed\"}"
+    }
+    return text
+  }
+
+  private static func parseJSON(_ payload: String) -> [String: Any] {
+    guard let data = payload.data(using: .utf8),
+          let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return [:]
+    }
+    return dict
+  }
+
+  private static func parseDate(_ raw: String) -> Date? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+
+    let isoFrac = ISO8601DateFormatter()
+    isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = isoFrac.date(from: trimmed) { return d }
+
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime]
+    if let d = iso.date(from: trimmed) { return d }
+
+    let localFormats = [
+      "yyyy-MM-dd'T'HH:mm:ss",
+      "yyyy-MM-dd'T'HH:mm",
+      "yyyy-MM-dd HH:mm:ss",
+      "yyyy-MM-dd HH:mm",
+      "yyyy-MM-dd",
+    ]
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    df.timeZone = TimeZone.current
+    for fmt in localFormats {
+      df.dateFormat = fmt
+      if let d = df.date(from: trimmed) { return d }
+    }
+    return nil
+  }
+
+  private static func formatISO(_ date: Date) -> String {
+    let iso = ISO8601DateFormatter()
+    iso.timeZone = TimeZone.current
+    iso.formatOptions = [.withInternetDateTime]
+    return iso.string(from: date)
+  }
+
+  static func listCalendarEvents(payload: String) async -> String {
+    let args = parseJSON(payload)
+    let daysAhead = max(1, min((args["days_ahead"] as? Int) ?? 7, 31))
+    let startStr = (args["start_date"] as? String) ?? ""
+
+    let store = EKEventStore()
+    do {
+      let granted = try await store.requestFullAccessToEvents()
+      guard granted else {
+        return jsonString(["ok": false, "error": "Brak uprawnień do Kalendarza na iPhonie. Włącz dostęp w Ustawieniach iOS."])
+      }
+    } catch {
+      return jsonString(["ok": false, "error": "Błąd uprawnień Kalendarza: \(error.localizedDescription)"])
+    }
+
+    let cal = Calendar.current
+    let baseDate = parseDate(startStr) ?? Date()
+    let startDate = startStr.count == 10 || startStr.isEmpty ? cal.startOfDay(for: baseDate) : baseDate
+    let endDate = cal.date(byAdding: .day, value: daysAhead, to: startDate) ?? startDate.addingTimeInterval(Double(daysAhead) * 86400)
+
+    let predicate = store.predicateForEvents(withStart: startDate, end: endDate, calendars: nil)
+    let events = store.events(matching: predicate).sorted { $0.startDate < $1.startDate }
+
+    let serialized: [[String: Any]] = events.prefix(30).map { ev in
+      [
+        "title": ev.title ?? "Wydarzenie bez nazwy",
+        "start": formatISO(ev.startDate),
+        "end": formatISO(ev.endDate),
+        "all_day": ev.isAllDay,
+        "location": ev.location ?? "",
+        "calendar": ev.calendar?.title ?? "",
+      ]
+    }
+    return jsonString(["ok": true, "events": serialized])
+  }
+
+  static func createCalendarEvent(payload: String) async -> String {
+    let args = parseJSON(payload)
+    let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let startStr = (args["start_iso"] as? String) ?? ""
+    let durationMinutes = max(5, min((args["duration_minutes"] as? Int) ?? 60, 1440))
+    let location = ((args["location"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let notes = ((args["notes"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !title.isEmpty, let startDate = parseDate(startStr) else {
+      return jsonString(["ok": false, "error": "Nieprawidłowy tytuł lub data wydarzenia."])
+    }
+
+    let store = EKEventStore()
+    do {
+      let granted = try await store.requestFullAccessToEvents()
+      guard granted else {
+        return jsonString(["ok": false, "error": "Brak uprawnień do Kalendarza na iPhonie. Włącz dostęp w Ustawieniach iOS."])
+      }
+      let event = EKEvent(eventStore: store)
+      event.title = title
+      event.startDate = startDate
+      event.endDate = startDate.addingTimeInterval(Double(durationMinutes) * 60.0)
+      if !location.isEmpty { event.location = location }
+      if !notes.isEmpty { event.notes = notes }
+      event.calendar = store.defaultCalendarForNewEvents ?? store.calendars(for: .event).first
+      try store.save(event, span: .thisEvent)
+      return jsonString([
+        "ok": true,
+        "title": title,
+        "start": formatISO(startDate),
+        "end": formatISO(event.endDate),
+        "calendar": event.calendar?.title ?? "",
+      ])
+    } catch {
+      return jsonString(["ok": false, "error": "Nie udało się zapisać wydarzenia: \(error.localizedDescription)"])
+    }
+  }
+
+  private static func normalize(_ s: String) -> String {
+    s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "pl_PL"))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  static func lookupContacts(payload: String) async -> String {
+    let args = parseJSON(payload)
+    let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !query.isEmpty else {
+      return jsonString(["ok": false, "error": "Puste zapytanie kontaktu."])
+    }
+
+    let store = CNContactStore()
+    do {
+      let granted = try await store.requestAccess(for: .contacts)
+      guard granted else {
+        return jsonString(["ok": false, "error": "Brak uprawnień do Kontaktów na iPhonie."])
+      }
+    } catch {
+      return jsonString(["ok": false, "error": "Błąd uprawnień Kontaktów: \(error.localizedDescription)"])
+    }
+
+    let needle = normalize(query)
+    let keys: [CNKeyDescriptor] = [
+      CNContactGivenNameKey as CNKeyDescriptor,
+      CNContactFamilyNameKey as CNKeyDescriptor,
+      CNContactNicknameKey as CNKeyDescriptor,
+      CNContactEmailAddressesKey as CNKeyDescriptor,
+    ]
+    let request = CNContactFetchRequest(keysToFetch: keys)
+    var matches: [[String: String]] = []
+
+    do {
+      try store.enumerateContacts(with: request) { contact, _ in
+        let emails = contact.emailAddresses.map { ($0.value as String).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !emails.isEmpty else { return }
+
+        let fullName = [contact.givenName, contact.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+        let candidates = [contact.givenName, contact.familyName, fullName, contact.nickname]
+          .map { normalize($0) }
+          .filter { !$0.isEmpty }
+
+        let matched = candidates.contains { cand in
+          cand == needle
+            || (cand.count >= 3 && (needle.hasPrefix(cand) || cand.hasPrefix(needle)))
+            || cand.contains(needle)
+        }
+        if matched {
+          for email in emails {
+            matches.append([
+              "name": fullName.isEmpty ? (contact.nickname.isEmpty ? email : contact.nickname) : fullName,
+              "email": email,
+            ])
+          }
+        }
+      }
+    } catch {
+      return jsonString(["ok": false, "error": "Nie udało się odczytać kontaktów: \(error.localizedDescription)"])
+    }
+
+    return jsonString(["ok": true, "matches": Array(matches.prefix(10))])
   }
 }

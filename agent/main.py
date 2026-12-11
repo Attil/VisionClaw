@@ -220,6 +220,7 @@ class Userdata:
     frames: FrameHolder
     tracer: Tracer = field(default_factory=lambda: Tracer("unknown"))
     room: rtc.Room | None = None
+    participant_identity: str = ""
     # Everything the assistant has said this session, in order; relay checks
     # read it to confirm a delivered result was actually spoken.
     spoken: list[str] = field(default_factory=list)
@@ -363,6 +364,8 @@ async def list_calendar_events(
         res = await run_list_calendar_events(
             days_ahead=days_ahead,
             start_date=start_date or None,
+            room=ctx.userdata.room,
+            participant_identity=ctx.userdata.participant_identity,
         )
     except Exception as exc:
         logger.exception("list_calendar_events failed: user=%s", ctx.userdata.user_id)
@@ -394,6 +397,8 @@ async def create_calendar_event(
             duration_minutes=duration_minutes,
             location=location,
             notes=notes,
+            room=ctx.userdata.room,
+            participant_identity=ctx.userdata.participant_identity,
         )
     except Exception as exc:
         logger.exception("create_calendar_event failed: user=%s title=%r", ctx.userdata.user_id, title)
@@ -419,7 +424,14 @@ async def send_email(
     and body to the user and gets explicit verbal confirmation; pass true ONLY after
     the user clearly confirms sending."""
     try:
-        res = await run_send_email(to=to, subject=subject, body=body, confirmed=confirmed)
+        res = await run_send_email(
+            to=to,
+            subject=subject,
+            body=body,
+            confirmed=confirmed,
+            room=ctx.userdata.room,
+            participant_identity=ctx.userdata.participant_identity,
+        )
     except Exception as exc:
         logger.exception("send_email failed: user=%s to=%r", ctx.userdata.user_id, to)
         ctx.userdata.tracer.emit("agent_action", tool="send_email", to=to, confirmed=confirmed, error=True)
@@ -1303,7 +1315,13 @@ async def entrypoint(ctx: JobContext):
 
     show_card = function_tool(_show_card, name="show_card")
 
-    userdata = Userdata(user_id=user_id, frames=frames, tracer=tracer, room=ctx.room)
+    userdata = Userdata(
+        user_id=user_id,
+        frames=frames,
+        tracer=tracer,
+        room=ctx.room,
+        participant_identity=participant.identity,
+    )
     staleness = StalenessSampler(frames)
     session = AgentSession(llm=build_llm(engine), userdata=userdata, video_sampler=staleness)
 

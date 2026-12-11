@@ -160,6 +160,88 @@ class ToolsExtraUnitTests(unittest.TestCase):
                 self.assertIn("Dodano wydarzenie", res)
                 self.assertIn("Rehabilitacja", res)
 
+    def test_calendar_and_contacts_livekit_rpc_priority(self) -> None:
+        import json
+
+        class FakeLocalParticipant:
+            async def perform_rpc(self, *, destination_identity, method, payload, response_timeout=None):
+                data = json.loads(payload)
+                if method == "calendar.list":
+                    return json.dumps({
+                        "ok": True,
+                        "events": [
+                            {
+                                "title": "Wizyta u kardiologa",
+                                "start": "2026-12-15T10:30:00+01:00",
+                                "end": "2026-12-15T11:15:00+01:00",
+                                "all_day": False,
+                                "location": "Przychodnia Centrum",
+                                "calendar": "iCloud",
+                            }
+                        ],
+                    })
+                if method == "calendar.create":
+                    return json.dumps({
+                        "ok": True,
+                        "title": data["title"],
+                        "calendar": "Domowy",
+                    })
+                if method == "contacts.lookup":
+                    if "damian" in data["query"].lower():
+                        return json.dumps({
+                            "ok": True,
+                            "matches": [{"name": "Damian Rakowski", "email": "attil2@gmail.com"}],
+                        })
+                    return json.dumps({
+                        "ok": True,
+                        "matches": [
+                            {"name": "Ania Kowalska", "email": "ania.k@example.com"},
+                            {"name": "Ania Nowak", "email": "ania.n@example.com"},
+                        ],
+                    })
+                raise RuntimeError("unsupported")
+
+        fake_room = MagicMock()
+        fake_room.local_participant = FakeLocalParticipant()
+
+        res_list = asyncio.run(
+            tools_extra.run_list_calendar_events(days_ahead=7, room=fake_room, participant_identity="mama")
+        )
+        self.assertIn("Wizyta u kardiologa", res_list)
+        self.assertIn("Przychodnia Centrum", res_list)
+
+        res_create = asyncio.run(
+            tools_extra.run_create_calendar_event(
+                "Fryzjer", "2026-12-16T15:00:00", 45, room=fake_room, participant_identity="mama"
+            )
+        )
+        self.assertIn("Dodano wydarzenie do kalendarza na iPhonie", res_create)
+        self.assertIn("Domowy", res_create)
+
+        smtp_env = {
+            "SMTP_HOST": "smtp.example.com",
+            "SMTP_PORT": "465",
+            "SMTP_USER": "mama@example.com",
+            "SMTP_PASSWORD": "app-password",
+            "EMAIL_CONTACTS": "",
+        }
+        with patch.dict(os.environ, smtp_env, clear=False):
+            res_one = asyncio.run(
+                tools_extra.run_send_email(
+                    "Damiana", "Cześć", "Zadzwoń proszę.", confirmed=False, room=fake_room, participant_identity="mama"
+                )
+            )
+            self.assertIn("attil2@gmail.com", res_one)
+            self.assertIn("WYMAGANE POTWIERDZENIE", res_one)
+
+            res_multi = asyncio.run(
+                tools_extra.run_send_email(
+                    "Ani", "Cześć", "Hej!", confirmed=False, room=fake_room, participant_identity="mama"
+                )
+            )
+            self.assertIn("kilka kontaktów", res_multi)
+            self.assertIn("ania.k@example.com", res_multi)
+
     def test_main_imports_cleanly(self) -> None:
         import main  # noqa: E402
         self.assertTrue(hasattr(main, "analyze_photo"))
