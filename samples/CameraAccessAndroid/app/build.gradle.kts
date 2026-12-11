@@ -27,9 +27,8 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     vectorDrawables { useSupportLibrary = true }
-    // Real phones are arm64; the x86/x86_64/arm32 native libs tripled the APK
-    // for the benefit of emulators nobody sideloads onto.
-    ndk { abiFilters += listOf("arm64-v8a") }
+    // Include both arm64-v8a (real phones) and x86_64 (Windows emulators: Android Studio / BlueStacks).
+    ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
   }
 
   buildTypes {
