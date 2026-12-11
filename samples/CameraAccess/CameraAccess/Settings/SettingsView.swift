@@ -49,9 +49,9 @@ struct SettingsView: View {
   // Applies immediately rather than on Save: the root view observes the same
   // key and swaps the capture pipeline live.
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
-  @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.openai.rawValue
+  @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.gemini.rawValue
   @AppStorage(SettingsManager.showCaptionsKey) private var showCaptions = true
-  @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = false
+  @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = true
 
   var body: some View {
     NavigationView {

@@ -25,8 +25,8 @@ struct StreamSessionView: View {
   @StateObject private var viewModel: StreamSessionViewModel
   @StateObject private var liveKit = LiveKitSession()
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
-  @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.openai.rawValue
-  @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = false
+  @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.gemini.rawValue
+  @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = true
   @State private var glassesAutoStarted = false
 
   private var captureSource: CaptureSource {
