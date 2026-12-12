@@ -11,9 +11,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import email
+from email.header import decode_header
+from email.utils import parsedate_to_datetime
+import html
+import imaplib
 import json
 import logging
 import os
+import re
 import smtplib
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -611,3 +617,233 @@ async def run_send_email(
 
     await asyncio.to_thread(_send_smtp_sync, to_addr, subj, content)
     return f"Wiadomość e-mail do {to_addr} o temacie „{subj}” została wysłana."
+
+
+# ---------------------------------------------------------------------------
+# 4. Read-only Email Inbox via IMAP (reuses SMTP_USER / SMTP_PASSWORD)
+# ---------------------------------------------------------------------------
+
+def _resolve_imap_host() -> str:
+    explicit = os.environ.get("IMAP_HOST", "").strip()
+    if explicit:
+        return explicit
+    smtp_host = os.environ.get("SMTP_HOST", "").strip().lower()
+    if smtp_host == "smtp.gmail.com":
+        return "imap.gmail.com"
+    if smtp_host == "smtp.mail.me.com":
+        return "imap.mail.me.com"
+    if smtp_host.startswith("smtp."):
+        return "imap." + smtp_host[5:]
+    return ""
+
+
+def _decode_mime_header(raw: str | None) -> str:
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for chunk, charset in decode_header(raw):
+        if isinstance(chunk, bytes):
+            enc = charset or "utf-8"
+            try:
+                parts.append(chunk.decode(enc, errors="replace"))
+            except LookupError:
+                parts.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return " ".join("".join(parts).split())
+
+
+def _html_to_plain(raw_html: str) -> str:
+    # Drop style/script blocks first, then strip tags and unescape entities.
+    cleaned = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
+    cleaned = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>|</tr>", "\n", cleaned)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+    cleaned = re.sub(r"[ \t\r\f\v]+", " ", cleaned)
+    cleaned = re.sub(r"\n\s*\n+", "\n", cleaned)
+    return cleaned.strip()
+
+
+def _extract_email_body(msg: email.message.Message, max_chars: int = 3000) -> str:
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = (part.get_content_type() or "").lower()
+            disp = (part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                continue
+            payload = part.get_payload(decode=True)
+            if not payload:
+                continue
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                text = payload.decode(charset, errors="replace")
+            except LookupError:
+                text = payload.decode("utf-8", errors="replace")
+            if ctype == "text/plain":
+                plain_parts.append(text)
+            elif ctype == "text/html":
+                html_parts.append(text)
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            try:
+                text = payload.decode(charset, errors="replace")
+            except LookupError:
+                text = payload.decode("utf-8", errors="replace")
+            if (msg.get_content_type() or "").lower() == "text/html":
+                html_parts.append(text)
+            else:
+                plain_parts.append(text)
+
+    if plain_parts:
+        body = "\n".join(p.strip() for p in plain_parts if p.strip())
+        body = re.sub(r"\r\n?", "\n", body)
+        body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    elif html_parts:
+        body = _html_to_plain("\n".join(html_parts))
+    else:
+        body = ""
+
+    # Shorten long raw URLs so TTS does not spell out 200-character tracking links.
+    body = re.sub(r"https?://\S{45,}", "[link]", body)
+    if len(body) > max_chars:
+        body = body[:max_chars].rstrip() + "… [treść skrócona]"
+    return body or "(wiadomość nie zawiera tekstu do odczytania)"
+
+
+def _format_email_date(raw_date: str | None, tz: ZoneInfo) -> str:
+    if not raw_date:
+        return ""
+    try:
+        dt = parsedate_to_datetime(raw_date)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        dt = dt.astimezone(tz)
+        day = _POLISH_DAYS[dt.weekday()]
+        return f"{day} {dt.strftime('%d.%m.%Y, %H:%M')}"
+    except Exception:
+        return raw_date.strip()
+
+
+def _imap_connect() -> imaplib.IMAP4_SSL:
+    host = _resolve_imap_host()
+    port = int(os.environ.get("IMAP_PORT", "993").strip() or "993")
+    user = (os.environ.get("IMAP_USER") or os.environ.get("SMTP_USER") or "").strip()
+    password = (os.environ.get("IMAP_PASSWORD") or os.environ.get("SMTP_PASSWORD") or "").strip()
+    if not host or not user or not password:
+        raise RuntimeError("IMAP_NOT_CONFIGURED")
+    conn = imaplib.IMAP4_SSL(host, port, timeout=20)
+    conn.login(user, password)
+    conn.select("INBOX", readonly=True)
+    return conn
+
+
+def _imap_list_emails_sync(limit: int, unread_only: bool, query: str, tz: ZoneInfo) -> str:
+    conn = _imap_connect()
+    try:
+        criteria = "UNSEEN" if unread_only else "ALL"
+        status, data = conn.uid("search", None, criteria)
+        if status != "OK" or not data or not data[0]:
+            return "Brak nieprzeczytanych wiadomości w skrzynce." if unread_only else "Skrzynka odbiorcza jest pusta."
+        all_uids = data[0].split()
+        # Inspect newest messages first (scan more if filtering by query).
+        scan_count = 40 if query.strip() else limit
+        candidate_uids = list(reversed(all_uids[-scan_count:]))
+        needle = _normalize_alias(query) if query.strip() else ""
+
+        results: list[str] = []
+        for uid_bytes in candidate_uids:
+            uid_str = uid_bytes.decode("ascii", errors="ignore")
+            st, msg_data = conn.uid("fetch", uid_str, "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            if st != "OK" or not msg_data:
+                continue
+            raw_headers = b""
+            flags_str = ""
+            for item in msg_data:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    flags_str = item[0].decode("utf-8", errors="ignore")
+                    raw_headers = item[1]
+                    break
+            if not raw_headers:
+                continue
+            hdr = email.message_from_bytes(raw_headers)
+            sender = _decode_mime_header(hdr.get("From")) or "Nieznany nadawca"
+            subject = _decode_mime_header(hdr.get("Subject")) or "(bez tematu)"
+            date_str = _format_email_date(hdr.get("Date"), tz)
+            is_unread = "\\Seen" not in flags_str
+
+            if needle:
+                haystack = _normalize_alias(f"{sender} {subject}")
+                if needle not in haystack:
+                    continue
+
+            status_tag = "[nieprzeczytana] " if is_unread else ""
+            results.append(f"- [ID {uid_str}] {status_tag}Od: {sender} | Data: {date_str} | Temat: {subject}")
+            if len(results) >= limit:
+                break
+
+        if not results:
+            if query.strip():
+                return f"Nie znaleziono w ostatnich wiadomościach maila pasującego do „{query}”."
+            return "Brak nieprzeczytanych wiadomości w skrzynce." if unread_only else "Skrzynka odbiorcza jest pusta."
+
+        header = "Najnowsze nieprzeczytane wiadomości:" if unread_only else "Najnowsze wiadomości w skrzynce:"
+        return header + "\n" + "\n".join(results)
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def _imap_read_email_sync(uid: str, tz: ZoneInfo) -> str:
+    conn = _imap_connect()
+    try:
+        target_uid = uid.strip()
+        if not target_uid:
+            status, data = conn.uid("search", None, "ALL")
+            if status != "OK" or not data or not data[0]:
+                return "Skrzynka odbiorcza jest pusta."
+            uids = data[0].split()
+            if not uids:
+                return "Skrzynka odbiorcza jest pusta."
+            target_uid = uids[-1].decode("ascii", errors="ignore")
+
+        st, msg_data = conn.uid("fetch", target_uid, "(BODY.PEEK[])")
+        if st != "OK" or not msg_data:
+            return f"Nie udało się pobrać wiadomości o ID {target_uid}."
+        raw_msg = b""
+        for item in msg_data:
+            if isinstance(item, tuple) and len(item) >= 2:
+                raw_msg = item[1]
+                break
+        if not raw_msg:
+            return f"Nie znaleziono wiadomości o ID {target_uid}."
+
+        msg = email.message_from_bytes(raw_msg)
+        sender = _decode_mime_header(msg.get("From")) or "Nieznany nadawca"
+        subject = _decode_mime_header(msg.get("Subject")) or "(bez tematu)"
+        date_str = _format_email_date(msg.get("Date"), tz)
+        body = _extract_email_body(msg)
+        return f"Wiadomość od: {sender}\nData: {date_str}\nTemat: {subject}\n\nTreść:\n{body}"
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+async def run_list_emails(limit: int = 5, unread_only: bool = False, query: str = "") -> str:
+    if not _resolve_imap_host() or not (os.environ.get("IMAP_USER") or os.environ.get("SMTP_USER")) or not (os.environ.get("IMAP_PASSWORD") or os.environ.get("SMTP_PASSWORD")):
+        return "Odczyt skrzynki pocztowej nie jest jeszcze skonfigurowany."
+    limit_clamped = max(1, min(int(limit), 10))
+    return await asyncio.to_thread(_imap_list_emails_sync, limit_clamped, bool(unread_only), query or "", get_user_timezone())
+
+
+async def run_read_email(uid: str = "") -> str:
+    if not _resolve_imap_host() or not (os.environ.get("IMAP_USER") or os.environ.get("SMTP_USER")) or not (os.environ.get("IMAP_PASSWORD") or os.environ.get("SMTP_PASSWORD")):
+        return "Odczyt skrzynki pocztowej nie jest jeszcze skonfigurowany."
+    return await asyncio.to_thread(_imap_read_email_sync, uid or "", get_user_timezone())

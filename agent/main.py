@@ -60,6 +60,8 @@ from tools_extra import (
     run_analyze_photo,
     run_create_calendar_event,
     run_list_calendar_events,
+    run_list_emails,
+    run_read_email,
     run_send_email,
 )
 
@@ -76,6 +78,7 @@ Widzisz obraz na żywo z kamery. Na pytania o otoczenie, przedmioty, etykiety i 
 Do szybkiego sprawdzenia aktualnych faktów (pogoda, godziny otwarcia, wiadomości, ceny) używaj narzędzia quick_search.
 Do dokładnego odczytania drobnego druku, etykiety, leku, ulotki, daty ważności, paragonu albo szczegółowej analizy widocznego przedmiotu/ubrania (w tym sprawdzenia informacji o produkcie w internecie) używaj narzędzia analyze_photo — pobiera ono aktualną klatkę w pełnej rozdzielczości.
 Do sprawdzania i dodawania wydarzeń w kalendarzu używaj list_calendar_events oraz create_calendar_event (w razie potrzeby sprawdź aktualną datę narzędziem get_current_datetime).
+Do sprawdzania i czytania skrzynki e-mail (najnowsze wiadomości, nieprzeczytane, wyszukiwanie od konkretnego nadawcy) używaj list_emails oraz read_email.
 Do wysyłania wiadomości e-mail używaj send_email. KRYTYCZNA ZASADA BEZPIECZEŃSTWA: przed wysłaniem maila ZAWSZE wywołaj najpierw send_email z confirmed=false (albo przeczytaj na głos odbiorcę, temat i pełną treść) i zapytaj użytkowniczkę o wyraźne potwierdzenie; dopiero po jej wyraźnym „tak, wyślij” wywołaj send_email z confirmed=true.
 Do notatek i list (np. „zanotuj to”, „dodaj mleko do listy zakupów”, „co mam na liście”) używaj narzędzi save_note, recall_notes, delete_note."""
 
@@ -448,6 +451,44 @@ async def send_email(
         ctx.userdata.tracer.emit("agent_action", tool="send_email", to=to, confirmed=confirmed, error=True)
         return f"Nie udało się wysłać wiadomości e-mail: {exc}"
     ctx.userdata.tracer.emit("agent_action", tool="send_email", to=to, confirmed=confirmed)
+    return res
+
+
+@function_tool
+async def list_emails(
+    ctx: RunContext[Userdata],
+    limit: int = 5,
+    unread_only: bool = False,
+    query: str = "",
+) -> str:
+    """List recent emails from the user's Gmail inbox (read-only; does not mark as read).
+    limit: number of emails to return (1 to 10, default 5).
+    unread_only: set true to list only unread emails.
+    query: optional sender name, email, or subject keyword to filter recent messages."""
+    try:
+        res = await run_list_emails(limit=limit, unread_only=unread_only, query=query)
+    except Exception as exc:
+        logger.exception("list_emails failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="list_emails", error=True)
+        return f"Nie udało się sprawdzić skrzynki pocztowej: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="list_emails", limit=limit, unread_only=unread_only)
+    return res
+
+
+@function_tool
+async def read_email(
+    ctx: RunContext[Userdata],
+    uid: str = "",
+) -> str:
+    """Read the full content of an email from the user's inbox (read-only).
+    uid: optional message ID from list_emails; leave empty to read the single newest email directly."""
+    try:
+        res = await run_read_email(uid=uid)
+    except Exception as exc:
+        logger.exception("read_email failed: user=%s uid=%r", ctx.userdata.user_id, uid)
+        ctx.userdata.tracer.emit("agent_action", tool="read_email", uid=uid, error=True)
+        return f"Nie udało się odczytać wiadomości e-mail: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="read_email", uid=uid)
     return res
 
 
@@ -1394,6 +1435,8 @@ async def entrypoint(ctx: JobContext):
                 get_current_datetime,
                 list_calendar_events,
                 create_calendar_event,
+                list_emails,
+                read_email,
                 send_email,
                 show_card,
                 save_note,
