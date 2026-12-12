@@ -57,6 +57,7 @@ from openai.types.beta.realtime.session import TurnDetection
 
 from tools_extra import (
     format_polish_now,
+    get_user_profile,
     run_analyze_photo,
     run_create_calendar_event,
     run_list_calendar_events,
@@ -1425,10 +1426,12 @@ async def entrypoint(ctx: JobContext):
             interrupted=bool(getattr(item, "interrupted", False)),
         )
 
+    profile_text = get_user_profile()
+    profile_context = f"\n\nKONTEKST I PREFERENCJE UŻYTKOWNICZKI:\n{profile_text}" if profile_text else ""
     now_context = f"\n\nAktualna data i godzina: {format_polish_now()}"
     await session.start(
         agent=Agent(
-            instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else "") + now_context,
+            instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else "") + profile_context + now_context,
             tools=[
                 analyze_photo,
                 quick_search,

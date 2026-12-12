@@ -51,6 +51,18 @@ Zasady:
 - Jeśli pytanie wymaga sprawdzenia informacji o widocznym produkcie lub leku (np. przeznaczenie, dawkowanie z ulotki, instrukcja), użyj wyszukiwania w Google i podaj zwięzłą, rzetelną odpowiedź."""
 
 
+def get_user_profile() -> str:
+    """Load optional personal user profile/preferences from Fly secrets
+    (USER_PROFILE_B64 preferred for multiline UTF-8 text, or USER_PROFILE)."""
+    b64_raw = os.environ.get("USER_PROFILE_B64", "").strip()
+    if b64_raw:
+        try:
+            return base64.b64decode(b64_raw).decode("utf-8").strip()
+        except Exception as exc:
+            logger.warning("Failed to decode USER_PROFILE_B64: %s", exc)
+    return os.environ.get("USER_PROFILE", "").strip()
+
+
 def get_user_timezone() -> ZoneInfo:
     tz_name = os.environ.get("USER_TIMEZONE", "Europe/Warsaw").strip() or "Europe/Warsaw"
     try:
@@ -110,10 +122,13 @@ async def run_analyze_photo(
     image_bytes = base64.b64decode(image_b64)
     model = os.environ.get("VISION_ANALYSIS_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
 
+    profile = get_user_profile()
+    vision_sys = _VISION_PROMPT + (f"\n\nProfil i preferencje użytkowniczki:\n{profile}" if profile else "")
+
     async def _call(with_search: bool) -> str:
         tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if with_search else None
         config = genai_types.GenerateContentConfig(
-            system_instruction=_VISION_PROMPT,
+            system_instruction=vision_sys,
             tools=tools,
             thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
         )
