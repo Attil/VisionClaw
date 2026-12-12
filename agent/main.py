@@ -44,8 +44,10 @@ from livekit.agents import (
     cli,
     function_tool,
 )
+from livekit.agents.types import APIConnectOptions
 from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
+from livekit.plugins.google.realtime.realtime_api import RealtimeSession as _GoogleRealtimeSession
 from openai.types.beta.realtime.session import TurnDetection
 
 from tools_extra import (
@@ -1032,6 +1034,25 @@ async def browse(ctx: RunContext[Userdata], task: str) -> str:
     return await _run_delegated(ctx, task, "browse", job, on_deliver=on_deliver)
 
 
+def _patch_google_realtime_reconnect() -> None:
+    """Work around livekit-plugins-google reconnecting with a stale resumption
+    handle 0.1s after an abrupt 1006 TCP reset, which Gemini rejects with fatal
+    1008 ('BidiGenerateContent session is already connected to an existing
+    client'). Forcing a fresh session on error clears the handle while LiveKit
+    replays the conversation history automatically."""
+    if getattr(_GoogleRealtimeSession, "_vc_reconnect_patched", False):
+        return
+    orig = _GoogleRealtimeSession._mark_restart_needed
+
+    def _patched_mark_restart_needed(self, on_error: bool = False) -> None:
+        orig(self, on_error=on_error)
+        if on_error:
+            self._fresh_session_needed = True
+
+    _GoogleRealtimeSession._mark_restart_needed = _patched_mark_restart_needed  # type: ignore[method-assign]
+    _GoogleRealtimeSession._vc_reconnect_patched = True  # type: ignore[attr-defined]
+
+
 def build_llm(engine: str):
     if engine == "openai":
         if not os.environ.get("OPENAI_API_KEY"):
@@ -1051,6 +1072,7 @@ def build_llm(engine: str):
                     interrupt_response=True,
                 ),
             )
+    _patch_google_realtime_reconnect()
     lang = os.environ.get("GEMINI_LANGUAGE", "").strip()
     kwargs = dict(
         model=os.environ.get("GEMINI_MODEL", "gemini-4-live"),
@@ -1059,6 +1081,11 @@ def build_llm(engine: str):
         # drive the clients' live captions.
         input_audio_transcription=genai_types.AudioTranscriptionConfig(),
         output_audio_transcription=genai_types.AudioTranscriptionConfig(),
+        # Removes Gemini Live's 2-minute hard cap on audio+video sessions.
+        context_window_compression=genai_types.ContextWindowCompressionConfig(
+            sliding_window=genai_types.SlidingWindow(),
+        ),
+        conn_options=APIConnectOptions(max_retry=5, retry_interval=2.0),
     )
     if lang:
         kwargs["language"] = lang
