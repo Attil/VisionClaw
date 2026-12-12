@@ -520,9 +520,14 @@ def resolve_recipient(to: str, contacts: dict[str, str] | None = None) -> tuple[
     if needle in book:
         return book[needle], None
 
-    # Handle Polish inflections like "Damiana"/"Damianowi" matching "damian"
+    # Handle Polish inflections and multi-word phrases like "Damiana", "Damianowi", "mojego syna Damiana"
+    tokens = [t for t in re.split(r"[^a-z0-9]+", needle) if t]
     for alias, addr in book.items():
-        if len(alias) >= 3 and (needle.startswith(alias) or alias.startswith(needle)):
+        if len(alias) >= 3 and (
+            needle.startswith(alias)
+            or alias.startswith(needle)
+            or any(tok.startswith(alias) or alias.startswith(tok) for tok in tokens if len(tok) >= 3)
+        ):
             return addr, None
 
     available = ", ".join(sorted(book.keys()))
