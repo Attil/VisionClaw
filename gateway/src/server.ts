@@ -495,9 +495,31 @@ app.post("/livekit-token", async (req, res) => {
     res.status(503).json({ error: { message: "LiveKit is not configured on this gateway" } });
     return;
   }
-  // Wake the sleeping performance-1x voice agent (if asleep) and wait until it
-  // registers with LiveKit Cloud so room creation dispatches immediately.
-  await ensureAgentAwake();
+  // Wake the sleeping voice agent (if asleep) and close any lingering previous
+  // room for this user in parallel so two sessions never overlap or burn double tokens.
+  const { AccessToken, RoomServiceClient } = await import("livekit-server-sdk");
+  const room = `vc-${userId}-${Date.now().toString(36)}`;
+  const closeStaleRooms = async () => {
+    try {
+      const httpUrl = LIVEKIT_URL.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+      const rsc = new RoomServiceClient(httpUrl, LIVEKIT_API_KEY, LIVEKIT_API_SECRET);
+      const rooms = await rsc.listRooms();
+      const prefix = `vc-${userId}-`;
+      await Promise.all(
+        rooms
+          .filter((r) => r.name.startsWith(prefix) && r.name !== room)
+          .map(async (r) => {
+            console.log(`[livekit] deleting previous room ${r.name} for ${userId}`);
+            await rsc.deleteRoom(r.name).catch((err) =>
+              console.warn(`[livekit] deleteRoom(${r.name}) failed:`, err),
+            );
+          }),
+      );
+    } catch (err) {
+      console.warn(`[livekit] stale room cleanup failed for ${userId}:`, err);
+    }
+  };
+  await Promise.all([ensureAgentAwake(), closeStaleRooms()]);
   // Ephemeral sessions: every call starts a fresh CMA session, briefed from
   // the task ledger instead of dragging the old session's transcript --
   // prefill cost stays flat as usage accumulates. Sessions that never ran a
@@ -514,7 +536,6 @@ app.post("/livekit-token", async (req, res) => {
   // call's first task. Kicking it off now hides the cold start behind call
   // setup and greeting time.
   void ensureUser(userId).catch((err) => console.warn(`[provision] pre-warm failed for ${userId}:`, err));
-  const { AccessToken } = await import("livekit-server-sdk");
   // The engine choice (gemini | openai) rides as participant metadata; the
   // worker reads it when the user joins and picks the realtime model.
   const engine = req.body?.engine === "openai" ? "openai" : "gemini";
@@ -542,7 +563,6 @@ app.post("/livekit-token", async (req, res) => {
   // One room per call, not per user: agent dispatch fires on room creation,
   // so a redial into a still-draining room from the previous call would get
   // no agent at all (observed live -- ~90s dead window after every hangup).
-  const room = `vc-${userId}-${Date.now().toString(36)}`;
   at.addGrant({ roomJoin: true, room, canPublish: true, canSubscribe: true });
   res.json({ url: LIVEKIT_URL, room, token: await at.toJwt() });
 });
