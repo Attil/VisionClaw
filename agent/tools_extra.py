@@ -97,28 +97,38 @@ async def run_analyze_photo(
     client: genai.Client,
     image_b64: str,
     question: str,
-    use_web_search: bool = True,
+    use_web_search: bool = False,
 ) -> str:
-    """Analyze a high-res JPEG frame with Gemini Vision (+ optional Google Search)."""
+    """Analyze a high-res JPEG frame with Gemini Vision (+ optional Google Search).
+    Falls back cleanly without Google Search if the API key has no search grounding quota (429)."""
     image_bytes = base64.b64decode(image_b64)
     model = os.environ.get("VISION_ANALYSIS_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
 
-    tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if use_web_search else None
-    config = genai_types.GenerateContentConfig(
-        system_instruction=_VISION_PROMPT,
-        tools=tools,
-        thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
-    )
+    async def _call(with_search: bool) -> str:
+        tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if with_search else None
+        config = genai_types.GenerateContentConfig(
+            system_instruction=_VISION_PROMPT,
+            tools=tools,
+            thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
+        )
+        resp = await client.aio.models.generate_content(
+            model=model,
+            contents=[
+                genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                question or "Opisz dokładnie to zdjęcie i przeczytaj widoczne napisy.",
+            ],
+            config=config,
+        )
+        return (resp.text or "").strip()
 
-    resp = await client.aio.models.generate_content(
-        model=model,
-        contents=[
-            genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-            question or "Opisz dokładnie to zdjęcie i przeczytaj widoczne napisy.",
-        ],
-        config=config,
-    )
-    text = (resp.text or "").strip()
+    try:
+        text = await _call(use_web_search)
+    except Exception as exc:
+        if use_web_search and ("429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)):
+            logger.warning("analyze_photo search grounding hit 429; retrying without Google Search")
+            text = await _call(False)
+        else:
+            raise
     return text or "Nie udało się odczytać zdjęcia. Spróbuj przybliżyć obiekt lub lepiej go oświetlić."
 
 

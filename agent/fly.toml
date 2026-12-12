@@ -1,4 +1,4 @@
-# VisionClaw voice agent worker hosted on Fly.io (Warsaw)
+# VisionClaw voice agent worker hosted on Fly.io (Frankfurt)
 app = 'crazy-crayfish'
 primary_region = 'fra'
 
@@ -10,7 +10,13 @@ primary_region = 'fra'
   GEMINI_VOICE = 'Kore'
   GEMINI_LANGUAGE = 'pl-PL'
   GATEWAY_URL = 'https://crazy-crayfish-gw.fly.dev'
+  IDLE_SHUTDOWN_SECONDS = '300'
+
+[[restart]]
+  policy = 'on-failure'
+  max_retries = 3
+  processes = ['app']
 
 [[vm]]
-  size = 'shared-cpu-1x'
-  memory = '1gb'
+  size = 'performance-1x'
+  memory = '2gb'

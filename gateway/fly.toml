@@ -12,6 +12,7 @@ primary_region = 'fra'
   AGENT_MODEL = 'claude-sonnet-5'
   AGENT_EFFORT = 'none'
   QUICK_ANSWER_TIMEOUT_MS = '45000'
+  FLY_AGENT_APP = 'crazy-crayfish'
 
 [http_service]
   internal_port = 8788

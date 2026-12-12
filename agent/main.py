@@ -24,7 +24,11 @@ import json
 import logging
 import os
 import re
+import signal
+import sys
+import threading
 import time
+import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -316,7 +320,7 @@ async def quick_search(ctx: RunContext[Userdata], query: str) -> str:
 async def analyze_photo(
     ctx: RunContext[Userdata],
     question: str,
-    use_web_search: bool = True,
+    use_web_search: bool = False,
 ) -> str:
     """Capture the latest full-resolution frame from the camera/glasses and analyze it
     in high detail using Gemini Vision (plus optional Google Search). Use this whenever
@@ -1485,7 +1489,50 @@ async def entrypoint(ctx: JobContext):
             logger.exception("failed to deliver reconnect note: user=%s", user_id)
 
 
+def _start_idle_shutdown_watcher() -> None:
+    """Exit cleanly (code 0) when idle with zero active calls for IDLE_SHUTDOWN_SECONDS
+    so Fly.io stops the performance-1x machine between calls ($0 while asleep).
+    Never stops while any call is active (active_jobs > 0)."""
+    raw = os.environ.get("IDLE_SHUTDOWN_SECONDS", "").strip()
+    try:
+        idle_s = int(raw) if raw else 0
+    except ValueError:
+        idle_s = 0
+    if idle_s <= 0 or "start" not in sys.argv[1:]:
+        return
+
+    port = int(os.environ.get("PORT", "8081") or "8081")
+    url = f"http://127.0.0.1:{port}/worker"
+
+    def _watch() -> None:
+        last_active = time.monotonic()
+        logger.info("idle shutdown watcher armed: timeout=%ds", idle_s)
+        while True:
+            time.sleep(10)
+            active_jobs = 0
+            try:
+                with urllib.request.urlopen(url, timeout=3) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                        active_jobs = int(data.get("active_jobs") or 0)
+            except Exception:
+                # Worker still starting or busy — never shut down on probe error.
+                last_active = time.monotonic()
+                continue
+            if active_jobs > 0:
+                last_active = time.monotonic()
+                continue
+            idle_for = time.monotonic() - last_active
+            if idle_for >= idle_s:
+                logger.info("idle shutdown: 0 active calls for %.0fs; stopping cleanly", idle_for)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    threading.Thread(target=_watch, name="idle-shutdown-watcher", daemon=True).start()
+
+
 if __name__ == "__main__":
+    _start_idle_shutdown_watcher()
     # Single-user deployment: 1 idle process avoids 4 idle Python workers
-    # competing for CPU/RAM on a small Fly.io machine.
+    # competing for CPU/RAM.
     cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))

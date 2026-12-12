@@ -408,6 +408,80 @@ app.post("/browse/await", async (req, res) => {
 });
 
 // LiveKit room ticket: the phone trades its gateway token for a short-lived
+async function probeAgentReady(agentApp: string, timeoutMs = 1000): Promise<boolean> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`http://${agentApp}.internal:8081/`, { signal: ctl.signal });
+    return r.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let wakeInFlight: Promise<void> | null = null;
+
+async function ensureAgentAwake(): Promise<void> {
+  const agentApp = process.env.FLY_AGENT_APP?.trim();
+  const flyToken = process.env.FLY_AGENT_TOKEN?.trim();
+  if (!agentApp || !flyToken) return;
+
+  // Fast path: already awake and registered with LiveKit Cloud.
+  if (await probeAgentReady(agentApp, 800)) return;
+
+  if (wakeInFlight) {
+    await wakeInFlight;
+    return;
+  }
+
+  wakeInFlight = (async () => {
+    const t0 = Date.now();
+    const headers = {
+      Authorization: flyToken.startsWith("FlyV1 ") ? flyToken : `Bearer ${flyToken}`,
+      "Content-Type": "application/json",
+    };
+    try {
+      const listRes = await fetch(`https://api.machines.dev/v1/apps/${agentApp}/machines`, { headers });
+      if (listRes.ok) {
+        const machines = (await listRes.json()) as Array<{ id: string; state: string }>;
+        for (const m of machines) {
+          if (m.state !== "started" && m.state !== "starting") {
+            console.log(`[wake] starting Fly agent machine ${m.id} (state=${m.state})`);
+            await fetch(`https://api.machines.dev/v1/apps/${agentApp}/machines/${m.id}/start`, {
+              method: "POST",
+              headers,
+            });
+          }
+        }
+      } else {
+        console.warn(`[wake] Fly machines list returned ${listRes.status}`);
+      }
+    } catch (err) {
+      console.warn("[wake] Fly machine start failed:", err);
+    }
+
+    // Wait until LiveKit worker reports 200 OK (registered with LiveKit Cloud),
+    // staying well within the iOS/Android 20s /livekit-token request timeout.
+    const deadline = t0 + 15_000;
+    while (Date.now() < deadline) {
+      if (await probeAgentReady(agentApp, 1000)) {
+        console.log(`[wake] agent ${agentApp} ready in ${Date.now() - t0}ms`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    console.warn(`[wake] timed out waiting for ${agentApp} after ${Date.now() - t0}ms`);
+  })();
+
+  try {
+    await wakeInFlight;
+  } finally {
+    wakeInFlight = null;
+  }
+}
+
 // room JWT. The LiveKit API secret never leaves the server, and each user gets
 // their own room -- the same isolation boundary as their CMA session.
 app.post("/livekit-token", async (req, res) => {
@@ -421,6 +495,9 @@ app.post("/livekit-token", async (req, res) => {
     res.status(503).json({ error: { message: "LiveKit is not configured on this gateway" } });
     return;
   }
+  // Wake the sleeping performance-1x voice agent (if asleep) and wait until it
+  // registers with LiveKit Cloud so room creation dispatches immediately.
+  await ensureAgentAwake();
   // Ephemeral sessions: every call starts a fresh CMA session, briefed from
   // the task ledger instead of dragging the old session's transcript --
   // prefill cost stays flat as usage accumulates. Sessions that never ran a
