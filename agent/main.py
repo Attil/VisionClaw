@@ -1533,6 +1533,6 @@ def _start_idle_shutdown_watcher() -> None:
 
 if __name__ == "__main__":
     _start_idle_shutdown_watcher()
-    # Single-user deployment: 1 idle process avoids 4 idle Python workers
-    # competing for CPU/RAM.
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))
+    # Single-user deployment: 1 idle process and generous load_threshold so
+    # rapid redials never get stuck on "Waiting for agent".
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1, load_threshold=0.95))
