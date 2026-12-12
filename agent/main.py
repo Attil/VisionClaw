@@ -45,6 +45,7 @@ from livekit.agents import (
     function_tool,
 )
 from livekit.agents.types import APIConnectOptions
+from livekit.agents.utils import images as lk_images
 from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from livekit.plugins.google.realtime.realtime_api import RealtimeSession as _GoogleRealtimeSession
@@ -139,9 +140,13 @@ class StalenessSampler:
         self.last_admit: float = 0.0
 
     def __call__(self, frame: rtc.VideoFrame, session) -> bool:
+        now = time.time()
+        # Keep the latest frame from RoomIO's single VideoStream so tools like
+        # analyze_photo don't need a second software video decoder.
+        self._holder.frame = frame
+        self._holder.arrived_at = now
         admitted = self._inner(frame, session)
         if admitted:
-            now = time.time()
             if self.last_admit:
                 logger.info(
                     "video to model: %.2fs since the previous frame (user_state=%s)",
@@ -319,7 +324,7 @@ async def analyze_photo(
     tables, or wants a very detailed description of clothes/objects or web lookup about
     the visible item."""
     t0 = time.monotonic()
-    image_b64 = encode_latest_frame(ctx.userdata.frames)
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
     if not image_b64:
         return "Nie widzę obecnie żadnego obrazu z kamery. Upewnij się, że kamera lub okulary przesyłają obraz i spróbuj ponownie."
     try:
@@ -1081,6 +1086,17 @@ def build_llm(engine: str):
         # drive the clients' live captions.
         input_audio_transcription=genai_types.AudioTranscriptionConfig(),
         output_audio_transcription=genai_types.AudioTranscriptionConfig(),
+        # Smaller/faster live-stream frames (~4x less CPU than 1024x1024 default);
+        # analyze_photo still grabs the full-resolution frame for small print.
+        image_encode_options=lk_images.EncodeOptions(
+            format="JPEG",
+            resize_options=lk_images.ResizeOptions(
+                width=512,
+                height=512,
+                strategy="scale_aspect_fit",
+            ),
+            quality=65,
+        ),
         # Removes Gemini Live's 2-minute hard cap on audio+video sessions.
         context_window_compression=genai_types.ContextWindowCompressionConfig(
             sliding_window=genai_types.SlidingWindow(),
@@ -1198,29 +1214,15 @@ def _watch_video(ctx: JobContext, holder: FrameHolder, tracer: "Tracer",
         if mismatch:
             logger.warning("capture source mismatch: declared=%s observed=%s", declared_source, source)
 
-    def start_reader(track: rtc.Track) -> None:
-        async def read() -> None:
-            stream = rtc.VideoStream(track)
-            async for ev in stream:
-                holder.frame = ev.frame
-                holder.rotation = int(getattr(ev, "rotation", 0) or 0)
-                holder.arrived_at = time.time()
-
-        t = asyncio.create_task(read())
-        _relay_tasks.add(t)
-        t.add_done_callback(_relay_tasks.discard)
-
     @ctx.room.on("track_subscribed")
     def _on_track(track: rtc.Track, publication: rtc.TrackPublication, participant: rtc.RemoteParticipant) -> None:
         if track.kind == rtc.TrackKind.KIND_VIDEO:
             note_source(getattr(publication, "name", None) or getattr(track, "name", None))
-            start_reader(track)
 
     for p in ctx.room.remote_participants.values():
         for pub in p.track_publications.values():
             if pub.track is not None and pub.track.kind == rtc.TrackKind.KIND_VIDEO:
                 note_source(getattr(pub, "name", None) or getattr(pub.track, "name", None))
-                start_reader(pub.track)
 
     return observed
 
@@ -1484,4 +1486,6 @@ async def entrypoint(ctx: JobContext):
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))
+    # Single-user deployment: 1 idle process avoids 4 idle Python workers
+    # competing for CPU/RAM on a small Fly.io machine.
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1))
