@@ -143,7 +143,10 @@ class StalenessSampler:
     how current the model's view is. Logging it turns that into a number."""
 
     def __init__(self, holder: FrameHolder) -> None:
-        self._inner = VoiceActivityVideoSampler(speaking_fps=1.0, silent_fps=0.3)
+        # 0.5 fps while speaking (1 frame / 2s), 0.1 fps when listening (1 frame / 10s).
+        # Cuts ambient video token spend dramatically while analyze_photo still grabs
+        # the full-resolution latest frame on demand.
+        self._inner = VoiceActivityVideoSampler(speaking_fps=0.5, silent_fps=0.1)
         self._holder = holder
         self.last_admit: float = 0.0
 
@@ -153,6 +156,9 @@ class StalenessSampler:
         # analyze_photo don't need a second software video decoder.
         self._holder.frame = frame
         self._holder.arrived_at = now
+        # Never burn paid video tokens while the user is silent/away (>15s).
+        if getattr(session, "user_state", None) == "away":
+            return False
         admitted = self._inner(frame, session)
         if admitted:
             if self.last_admit:
@@ -1124,14 +1130,18 @@ def build_llm(engine: str):
                 ),
             )
     _patch_google_realtime_reconnect()
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-4-live").strip() or "gemini-4-live"
     lang = os.environ.get("GEMINI_LANGUAGE", "").strip()
     kwargs = dict(
-        model=os.environ.get("GEMINI_MODEL", "gemini-4-live"),
+        model=model_name,
         voice=os.environ.get("GEMINI_VOICE", "Kore"),
         # Off unless asked: these feed the lk.transcription text streams that
         # drive the clients' live captions.
         input_audio_transcription=genai_types.AudioTranscriptionConfig(),
         output_audio_transcription=genai_types.AudioTranscriptionConfig(),
+        # Low-res ambient stream (~66 tokens/frame vs 258) cuts video token spend ~4x;
+        # analyze_photo still captures the full-res 1280px frame when reading text.
+        media_resolution=genai_types.MediaResolution.MEDIA_RESOLUTION_LOW,
         # Smaller/faster live-stream frames (~4x less CPU than 1024x1024 default);
         # analyze_photo still grabs the full-resolution frame for small print.
         image_encode_options=lk_images.EncodeOptions(
@@ -1143,12 +1153,18 @@ def build_llm(engine: str):
             ),
             quality=65,
         ),
-        # Removes Gemini Live's 2-minute hard cap on audio+video sessions.
+        # Cap sliding window tightly so longer calls don't snowball token costs
+        # quadratically, while removing Gemini Live's 2-minute audio+video cap.
         context_window_compression=genai_types.ContextWindowCompressionConfig(
-            sliding_window=genai_types.SlidingWindow(),
+            trigger_tokens=12000,
+            sliding_window=genai_types.SlidingWindow(target_tokens=6000),
         ),
         conn_options=APIConnectOptions(max_retry=5, retry_interval=2.0),
     )
+    if "gemini-4-live" in model_name:
+        kwargs["thinking_config"] = genai_types.ThinkingConfig(
+            thinking_level=genai_types.ThinkingLevel.MINIMAL,
+        )
     if lang:
         kwargs["language"] = lang
     return google.beta.realtime.RealtimeModel(**kwargs)
@@ -1400,11 +1416,48 @@ async def entrypoint(ctx: JobContext):
     staleness = StalenessSampler(frames)
     session = AgentSession(llm=build_llm(engine), userdata=userdata, video_sampler=staleness)
 
+    # Auto-hangup after 3 min of user silence so an accidental pocket-open call
+    # never drains Gemini Live credits indefinitely.
+    inactivity_s = int(os.environ.get("INACTIVITY_HANGUP_SECONDS", "180") or "180")
+    last_user_activity = time.monotonic()
+
+    @session.on("user_state_changed")
+    def _on_user_state(ev) -> None:
+        nonlocal last_user_activity
+        if getattr(ev, "new_state", None) == "speaking":
+            last_user_activity = time.monotonic()
+
+    async def _inactivity_watchdog() -> None:
+        if inactivity_s <= 0:
+            return
+        while True:
+            await asyncio.sleep(15)
+            idle = time.monotonic() - last_user_activity
+            if idle >= inactivity_s:
+                logger.info("inactivity hangup: user=%s silent for %.0fs; closing session", user_id, idle)
+                try:
+                    await session.aclose()
+                except Exception:
+                    logger.debug("inactivity session.aclose error", exc_info=True)
+                try:
+                    await ctx.room.disconnect()
+                except Exception:
+                    logger.debug("inactivity room.disconnect error", exc_info=True)
+                return
+
+    inactivity_task = asyncio.create_task(_inactivity_watchdog())
+
+    async def _stop_inactivity() -> None:
+        inactivity_task.cancel()
+
+    ctx.add_shutdown_callback(_stop_inactivity)
+
     # The transcript pair the study runs on: final ASR of what the user said,
     # and the voice model's spoken reply (from output transcription). Items with
     # no text (tool plumbing, handoffs) are skipped.
     @session.on("conversation_item_added")
     def _on_conversation_item(ev) -> None:
+        nonlocal last_user_activity
         item = ev.item
         role = getattr(item, "role", None)
         text = (getattr(item, "text_content", None) or "").strip()
@@ -1413,6 +1466,8 @@ async def entrypoint(ctx: JobContext):
         text = re.sub(r"<ctrl\d+>", "", text).strip()
         if not text or role not in ("user", "assistant"):
             return
+        if role == "user":
+            last_user_activity = time.monotonic()
         if role == "user" and staleness.last_admit:
             logger.info(
                 "view age at end of user turn: %.2fs",
@@ -1579,6 +1634,6 @@ def _start_idle_shutdown_watcher() -> None:
 
 if __name__ == "__main__":
     _start_idle_shutdown_watcher()
-    # Single-user deployment: 1 idle process and generous load_threshold so
-    # rapid redials never get stuck on "Waiting for agent".
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=1, load_threshold=0.95))
+    # Single-user deployment: 0 pre-forked idle processes shaves ~5s off cold start
+    # on wake-on-connect, and generous load_threshold avoids false "Waiting for agent".
+    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=0, load_threshold=0.95))
