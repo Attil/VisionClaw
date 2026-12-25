@@ -8,6 +8,10 @@ on:
       - 'samples/CameraAccess/**'
       - '.github/workflows/build-ios-ipa.yml'
 
+concurrency:
+  group: build-ios-ipa
+  cancel-in-progress: true
+
 jobs:
   build-ios:
     runs-on: macos-latest
