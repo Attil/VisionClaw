@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
 import email
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
@@ -21,10 +22,15 @@ import json
 import logging
 import math
 import os
+import pickle
 import re
 import smtplib
+import tempfile
+import threading
 import time
 import unicodedata
+import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
@@ -1160,6 +1166,7 @@ async def run_compare_product_price(
 async def fetch_device_coordinates(
     room: Any,
     participant_identity: str | None,
+    timeout: float = 15.0,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Request GPS coordinates from iPhone via LiveKit RPC `location.current`.
     Returns (coords_dict, error_message)."""
@@ -1168,7 +1175,7 @@ async def fetch_device_coordinates(
         participant_identity,
         "location.current",
         {},
-        timeout=15.0,
+        timeout=timeout,
     )
     if rpc_res is None:
         return None, (
@@ -1240,11 +1247,33 @@ async def run_get_current_location(room: Any, participant_identity: str | None) 
 
 
 # ---------------------------------------------------------------------------
-# 10. Warsaw Public Transit (WTP / api.um.warszawa.pl + Search fallback)
+# 10. Warsaw Public Transit (Official ZTM GTFS gtfs.ztm.waw.pl/last + Search fallback)
 # ---------------------------------------------------------------------------
 
-_WTP_STOPS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
-_WTP_STOPS_TTL_S = 12 * 3600
+_GTFS_URL = "https://gtfs.ztm.waw.pl/last"
+_GTFS_CACHE_DIR = tempfile.gettempdir()
+_GTFS_MEM: dict[str, Any] | None = None
+_GTFS_BUILD_LOCK = threading.Lock()
+_GTFS_BUILDING = False
+
+_STOP_ABBREVS: dict[str, tuple[str, ...]] = {
+    "dw": ("dworzec", "dworca"),
+    "pl": ("plac", "placu"),
+    "al": ("aleja", "aleje", "alei"),
+    "os": ("osiedle", "osiedla"),
+    "cm": ("cmentarz", "cmentarza"),
+    "r": ("rondo", "ronda"),
+    "sw": ("swiety", "swietego", "swieta"),
+    "gen": ("general", "generala"),
+    "ks": ("ksiadz", "ksiedza"),
+    "zach": ("zachodni", "zachodnia"),
+    "wsch": ("wschodni", "wschodnia"),
+    "pln": ("polnocny", "polnocna"),
+    "pld": ("poludniowy", "poludniowa"),
+    "gl": ("glowny", "glowna"),
+}
+
+_WEEKDAY_COLS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -1256,172 +1285,347 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-_WTP_NEW_API = "https://dane.um.warszawa.pl/api/action/"
-_WTP_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+def _gtfs_cache_path(today_str: str) -> str:
+    return os.path.join(_GTFS_CACHE_DIR, f"wtp_gtfs_{today_str}.pkl")
 
 
-def _wtp_is_jwt(api_key: str) -> bool:
-    return bool(_WTP_JWT_RE.match(api_key.strip()))
+def _build_gtfs_index_sync(today_str: str, weekday_idx: int) -> dict[str, Any]:
+    """Download official ZTM Warsaw GTFS zip and index ONLY today's active schedule."""
+    t0 = time.monotonic()
+    req = urllib.request.Request(_GTFS_URL, headers={"User-Agent": "VisionClaw-Assistive/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw_zip = resp.read()
+    t_dl = time.monotonic() - t0
 
+    zf = zipfile.ZipFile(io.BytesIO(raw_zip))
+    weekday_col = _WEEKDAY_COLS[weekday_idx]
+    active_svcs: set[str] = set()
+    if "calendar.txt" in zf.namelist():
+        with zf.open("calendar.txt") as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+                sd = (row.get("start_date") or "").strip()
+                ed = (row.get("end_date") or "").strip()
+                if sd <= today_str <= ed and (row.get(weekday_col) or "").strip() == "1":
+                    sid = (row.get("service_id") or "").strip()
+                    if sid:
+                        active_svcs.add(sid)
+    if "calendar_dates.txt" in zf.namelist():
+        with zf.open("calendar_dates.txt") as f:
+            for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+                if (row.get("date") or "").strip() != today_str:
+                    continue
+                sid = (row.get("service_id") or "").strip()
+                ex = (row.get("exception_type") or "").strip()
+                if ex == "1" and sid:
+                    active_svcs.add(sid)
+                elif ex == "2":
+                    active_svcs.discard(sid)
 
-def _wtp_row_to_dict(row: Any) -> dict[str, Any]:
-    entries = row if isinstance(row, list) else (row.get("values") or [] if isinstance(row, dict) else [])
-    return {
-        item.get("key"): item.get("value")
-        for item in entries
-        if isinstance(item, dict) and "key" in item
-    }
+    routes_by_id: dict[str, str] = {}
+    route_descs: dict[str, str] = {}
+    with zf.open("routes.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            rid = (row.get("route_id") or "").strip()
+            short = (row.get("route_short_name") or "").strip()
+            desc = (row.get("route_desc") or "").strip()
+            if rid and short:
+                routes_by_id[rid] = short
+                short_u = short.upper()
+                if desc and short_u not in route_descs:
+                    route_descs[short_u] = desc
 
+    trips: dict[str, tuple[str, str]] = {}
+    with zf.open("trips.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            svc = (row.get("service_id") or "").strip()
+            if active_svcs and svc not in active_svcs:
+                continue
+            tid = (row.get("trip_id") or "").strip()
+            rid = (row.get("route_id") or "").strip()
+            ln = routes_by_id.get(rid, rid)
+            hs = (row.get("trip_headsign") or "").strip()
+            prefix = f"{ln} -> "
+            if hs.startswith(prefix):
+                hs = hs[len(prefix):].strip()
+            if tid:
+                trips[tid] = (ln, hs)
 
-async def _wtp_get_stops(http: aiohttp.ClientSession, api_key: str) -> list[dict[str, Any]]:
-    global _WTP_STOPS_CACHE
-    now = time.monotonic()
-    if _WTP_STOPS_CACHE and (now - _WTP_STOPS_CACHE[0]) < _WTP_STOPS_TTL_S:
-        return _WTP_STOPS_CACHE[1]
-
-    if _wtp_is_jwt(api_key):
-        url = _WTP_NEW_API + "get_ztm_przystanki_komunikacji_miejskiej"
-        headers = {"Authorization": api_key.strip()}
-        async with http.post(url, headers=headers, timeout=aiohttp.ClientTimeout(total=25)) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"dane.um.warszawa.pl HTTP {resp.status}")
-            raw_rows = await resp.json()
-    else:
-        url = "https://api.um.warszawa.pl/api/action/dbstore_get/"
-        params = {"id": "ab75c33d-3a26-4342-b36a-6e5fef0a3ac3", "apikey": api_key}
-        async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-            data = await resp.json()
-        raw_rows = data.get("result") if isinstance(data, dict) else data
-
-    if not isinstance(raw_rows, list):
-        raise RuntimeError(f"WTP API zwróciło nieoczekiwaną odpowiedź: {str(raw_rows)[:120]}")
-
-    stops: list[dict[str, Any]] = []
-    for row in raw_rows:
-        vals = _wtp_row_to_dict(row)
-        name = str(vals.get("nazwa_zespolu") or "").strip()
-        zespol = str(vals.get("zespol") or "").strip()
-        slupek = str(vals.get("slupek") or "").strip()
-        if not name or not zespol or not slupek:
-            continue
-        try:
-            lat = float(vals.get("szer_geo"))
-            lon = float(vals.get("dlug_geo"))
-        except Exception:
-            lat, lon = 0.0, 0.0
-        stops.append({
-            "name": name,
-            "norm_name": _normalize_alias(name),
-            "zespol": zespol,
-            "slupek": slupek,
-            "direction": str(vals.get("kierunek") or "").strip(),
-            "lat": lat,
-            "lon": lon,
-        })
-    _WTP_STOPS_CACHE = (now, stops)
-    return stops
-
-
-async def _wtp_departures_for_post(
-    http: aiohttp.ClientSession,
-    api_key: str,
-    stop: dict[str, Any],
-    filter_line: str,
-    now_dt: datetime,
-) -> list[tuple[int, str, str, str]]:
-    """Return list of (minutes_away, line, hhmm, direction) within next 60 min."""
-    is_jwt = _wtp_is_jwt(api_key)
-    auth_headers = {"Authorization": api_key.strip()}
-    if is_jwt:
-        async with http.post(
-            _WTP_NEW_API + "get_ztm_lista_linii_na_przystanku",
-            headers=auth_headers,
-            json={"busstopId": stop["zespol"], "busstopNr": stop["slupek"]},
-            timeout=aiohttp.ClientTimeout(total=10),
-        ) as resp:
-            if resp.status != 200:
-                return []
-            raw_lines = await resp.json()
-    else:
-        lines_url = "https://api.um.warszawa.pl/api/action/dbtimetable_get/"
-        params_lines = {
-            "id": "88cd555f-6f31-43ca-9de4-66c479ad5942",
-            "busstopId": stop["zespol"],
-            "busstopNr": stop["slupek"],
-            "apikey": api_key,
-        }
-        async with http.get(lines_url, params=params_lines, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-            ldata = await resp.json()
-        raw_lines = ldata.get("result") if isinstance(ldata, dict) else ldata
-
-    lines: list[str] = []
-    if isinstance(raw_lines, list):
-        for entry in raw_lines:
-            vals = _wtp_row_to_dict(entry)
-            if vals.get("linia"):
-                lines.append(str(vals["linia"]).strip())
-
-    want_line = filter_line.strip().upper()
-    if want_line:
-        lines = [ln for ln in lines if ln.upper() == want_line]
-    else:
-        lines = lines[:8]  # cap parallel timetable requests per post
-
-    now_sec = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
-    upcoming: list[tuple[int, str, str, str]] = []
-
-    async def _fetch_line(ln: str) -> None:
-        try:
-            if is_jwt:
-                async with http.post(
-                    _WTP_NEW_API + "get_ztm_odjazdy_linii_z_przystanku",
-                    headers=auth_headers,
-                    json={"busstopId": stop["zespol"], "busstopNr": stop["slupek"], "line": ln},
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as r:
-                    if r.status != 200:
-                        return
-                    rows = await r.json()
-            else:
-                p = {
-                    "id": "e923fa0e-d96c-43f9-ae6e-60518c9f3238",
-                    "busstopId": stop["zespol"],
-                    "busstopNr": stop["slupek"],
-                    "line": ln,
-                    "apikey": api_key,
-                }
-                async with http.get(
-                    "https://api.um.warszawa.pl/api/action/dbtimetable_get/",
-                    params=p,
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as r:
-                    tdata = await r.json()
-                rows = tdata.get("result") if isinstance(tdata, dict) else tdata
-        except Exception:
-            return
-        if not isinstance(rows, list):
-            return
-        for row in rows:
-            vals = _wtp_row_to_dict(row)
-            czas = str(vals.get("czas") or "").strip()
-            kierunek = str(vals.get("kierunek") or stop["direction"] or "").strip()
-            parts = czas.split(":")
-            if len(parts) < 2:
+    stops: dict[str, dict[str, Any]] = {}
+    with zf.open("stops.txt") as f:
+        for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")):
+            sid = (row.get("stop_id") or "").strip()
+            name = (row.get("stop_name") or "").strip()
+            if not sid or not name:
                 continue
             try:
-                hh, mm = int(parts[0]), int(parts[1])
-                ss = int(parts[2]) if len(parts) >= 3 else 0
+                lat = float(row.get("stop_lat") or 0)
+                lon = float(row.get("stop_lon") or 0)
+            except ValueError:
+                lat, lon = 0.0, 0.0
+            stops[sid] = {
+                "id": sid,
+                "code": (row.get("stop_code") or "").strip(),
+                "name": name,
+                "norm_name": _normalize_alias(name),
+                "lat": lat,
+                "lon": lon,
+            }
+
+    departures: dict[str, list[tuple[int, str, str]]] = {}
+    stops_by_line: dict[str, set[str]] = {}
+    prefixes = tuple((s + "_").encode("ascii") for s in active_svcs) if active_svcs else ()
+    # Check if trip_ids actually share the service_id_ prefix (ZTM Warsaw does) for 10x faster scanning.
+    use_prefix = bool(prefixes) and any(tid.startswith(tuple(s + "_" for s in active_svcs)) for tid in list(trips)[:10])
+
+    with zf.open("stop_times.txt") as f:
+        next(f, None)  # skip header
+        for raw in f:
+            if use_prefix and not raw.startswith(prefixes):
+                continue
+            parts = raw.split(b",", 4)
+            if len(parts) < 4:
+                continue
+            tid = parts[0].decode("ascii", errors="ignore")
+            trip_info = trips.get(tid)
+            if trip_info is None:
+                continue
+            dep_b = parts[2]
+            if len(dep_b) < 5:
+                continue
+            try:
+                dep_min = int(dep_b[0:2]) * 60 + int(dep_b[3:5])
             except ValueError:
                 continue
-            dep_sec = hh * 3600 + mm * 60 + ss
-            diff_min = (dep_sec - now_sec) // 60
-            if 0 <= diff_min <= 60:
-                disp_h = hh % 24
-                upcoming.append((diff_min, ln, f"{disp_h:02d}:{mm:02d}", kierunek))
+            sid = parts[3].decode("ascii", errors="ignore")
+            ln, hs = trip_info
+            departures.setdefault(sid, []).append((dep_min, ln, hs))
+            stops_by_line.setdefault(ln.upper(), set()).add(sid)
 
-    await asyncio.gather(*(_fetch_line(ln) for ln in lines))
-    upcoming.sort(key=lambda x: x[0])
-    return upcoming[:8]
+    for deps in departures.values():
+        deps.sort(key=lambda item: item[0])
+
+    index = {
+        "date": today_str,
+        "stops": stops,
+        "departures": departures,
+        "stops_by_line": stops_by_line,
+        "route_descs": route_descs,
+    }
+
+    # Persist atomically in /tmp so spawned LiveKit job processes load it in ~0.15s.
+    try:
+        cache_path = _gtfs_cache_path(today_str)
+        tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "wb") as out:
+            pickle.dump(index, out, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cache_path)
+        for fname in os.listdir(_GTFS_CACHE_DIR):
+            if fname.startswith("wtp_gtfs_") and fname.endswith(".pkl") and fname != os.path.basename(cache_path):
+                try:
+                    os.remove(os.path.join(_GTFS_CACHE_DIR, fname))
+                except OSError:
+                    pass
+    except Exception:
+        logger.debug("could not write GTFS cache to /tmp", exc_info=True)
+
+    logger.info(
+        "WTP GTFS indexed for %s: dl=%.2fs total=%.2fs stops=%d lines=%d",
+        today_str, t_dl, time.monotonic() - t0, len(stops), len(stops_by_line),
+    )
+    return index
+
+
+def _load_gtfs_from_disk_or_mem(today_str: str) -> dict[str, Any] | None:
+    global _GTFS_MEM
+    if _GTFS_MEM is not None and _GTFS_MEM.get("date") == today_str:
+        return _GTFS_MEM
+    path = _gtfs_cache_path(today_str)
+    if os.path.exists(path):
+        try:
+            with open(path, "rb") as f:
+                loaded = pickle.load(f)
+            if isinstance(loaded, dict) and loaded.get("date") == today_str:
+                _GTFS_MEM = loaded
+                return _GTFS_MEM
+        except Exception:
+            logger.debug("failed reading cached GTFS pickle", exc_info=True)
+    return None
+
+
+def start_gtfs_warmup_thread() -> None:
+    """Kick off background download+index of today's official ZTM Warsaw GTFS feed."""
+    global _GTFS_BUILDING
+    now_dt = datetime.now(get_user_timezone())
+    today_str = now_dt.strftime("%Y%m%d")
+    if _load_gtfs_from_disk_or_mem(today_str) is not None:
+        return
+    with _GTFS_BUILD_LOCK:
+        if _GTFS_BUILDING:
+            return
+        _GTFS_BUILDING = True
+
+    def _worker() -> None:
+        global _GTFS_MEM, _GTFS_BUILDING
+        try:
+            idx = _build_gtfs_index_sync(today_str, now_dt.weekday())
+            _GTFS_MEM = idx
+        except Exception as exc:
+            logger.warning("WTP GTFS warmup failed: %s", exc)
+        finally:
+            with _GTFS_BUILD_LOCK:
+                _GTFS_BUILDING = False
+
+    threading.Thread(target=_worker, name="wtp-gtfs-warmup", daemon=True).start()
+
+
+async def _get_gtfs_index(now_dt: datetime, max_wait_s: float = 4.0) -> dict[str, Any] | None:
+    today_str = now_dt.strftime("%Y%m%d")
+    cached = _load_gtfs_from_disk_or_mem(today_str)
+    if cached is not None:
+        return cached
+    start_gtfs_warmup_thread()
+    deadline = time.monotonic() + max_wait_s
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.25)
+        cached = _load_gtfs_from_disk_or_mem(today_str)
+        if cached is not None:
+            return cached
+        if not _GTFS_BUILDING:
+            break
+    return _load_gtfs_from_disk_or_mem(today_str)
+
+
+def _match_stop_name(norm_query: str, stop_norm_name: str) -> bool:
+    if not norm_query:
+        return False
+    if norm_query in stop_norm_name:
+        return True
+    q_words = re.findall(r"[a-z0-9]+", norm_query)
+    if not q_words:
+        return False
+    s_words = re.findall(r"[a-z0-9]+", stop_norm_name)
+    expanded: list[str] = []
+    for w in s_words:
+        expanded.append(w)
+        expanded.extend(_STOP_ABBREVS.get(w, ()))
+    return all(any(sw.startswith(qw) or qw.startswith(sw) for sw in expanded if len(sw) >= 2) for qw in q_words)
+
+
+def _query_gtfs_departures(
+    index: dict[str, Any],
+    stop_name: str,
+    line: str,
+    direction: str,
+    lat: float | None,
+    lon: float | None,
+    now_dt: datetime,
+) -> str | None:
+    stops: dict[str, dict[str, Any]] = index["stops"]
+    departures: dict[str, list[tuple[int, str, str]]] = index["departures"]
+    stops_by_line: dict[str, set[str]] = index["stops_by_line"]
+    route_descs: dict[str, str] = index["route_descs"]
+
+    want_line = line.strip().upper()
+    want_dir = _normalize_alias(direction) if direction.strip() else ""
+    now_min = now_dt.hour * 60 + now_dt.minute
+
+    # Restrict candidate stop IDs if a specific line was requested
+    line_stop_ids: set[str] | None = None
+    if want_line:
+        line_stop_ids = stops_by_line.get(want_line)
+        if not line_stop_ids:
+            return f"Linia {want_line} nie kursuje dzisiaj według oficjalnego rozkładu WTP Warszawa."
+
+    matched_stops: list[tuple[float | None, dict[str, Any]]] = []
+    if stop_name.strip():
+        raw_q = stop_name.strip()
+        post_match = re.search(r"\b(\d{2})\b$", raw_q)
+        wanted_post = post_match.group(1) if post_match else ""
+        base_name = _normalize_alias(raw_q[:post_match.start()].strip() if post_match else raw_q)
+
+        pool = [stops[sid] for sid in line_stop_ids if sid in stops] if line_stop_ids is not None else list(stops.values())
+        exact = [s for s in pool if s["norm_name"] == base_name]
+        candidates = exact or [s for s in pool if _match_stop_name(base_name, s["norm_name"])]
+        if wanted_post:
+            candidates = [s for s in candidates if s["code"] == wanted_post] or candidates
+        if not candidates and line_stop_ids is not None:
+            return f"Linia {want_line} nie zatrzymuje się dziś na przystanku „{stop_name}”."
+        matched_stops = [(None, s) for s in candidates[:6]]
+    elif lat is not None and lon is not None:
+        pool = [stops[sid] for sid in line_stop_ids if sid in stops] if line_stop_ids is not None else list(stops.values())
+        with_dist = [
+            (_haversine_m(lat, lon, s["lat"], s["lon"]), s)
+            for s in pool
+            if s["lat"] and s["lon"]
+        ]
+        with_dist.sort(key=lambda pair: pair[0])
+        max_dist = 2000.0 if want_line else 800.0
+        close = [(d, s) for d, s in with_dist[:6] if d <= max_dist]
+        if not close and with_dist and want_line:
+            close = with_dist[:2]  # show nearest stop of that line even if further away
+        matched_stops = close
+    elif want_line:
+        desc = route_descs.get(want_line, "")
+        short_desc = desc.split("|")[0].strip() if desc else ""
+        if short_desc:
+            return (
+                f"Linia {want_line} kursuje dziś na trasie: {short_desc}. "
+                "Podaj nazwę przystanku albo włącz lokalizację GPS, to podam dokładne najbliższe odjazdy."
+            )
+        return f"Linia {want_line} kursuje dzisiaj. Podaj nazwę przystanku, a sprawdzę dokładne odjazdy."
+    else:
+        return "Podaj proszę nazwę przystanku lub numer linii WTP w Warszawie, a sprawdzę najbliższe odjazdy."
+
+    if not matched_stops:
+        return f"Nie znalazłam w oficjalnym rozkładzie WTP przystanku pasującego do „{stop_name}”."
+
+    out_blocks: list[str] = []
+    for dist_m, st in matched_stops:
+        raw_deps = departures.get(st["id"]) or []
+        upcoming: list[tuple[int, str, str, str]] = []
+        for dep_min, ln, hs in raw_deps:
+            if want_line and ln.upper() != want_line:
+                continue
+            diff = dep_min - now_min
+            if 0 <= diff <= 90:
+                if want_dir and want_dir not in _normalize_alias(hs):
+                    continue
+                hh = (dep_min // 60) % 24
+                mm = dep_min % 60
+                upcoming.append((diff, ln, f"{hh:02d}:{mm:02d}", hs))
+                if len(upcoming) >= 4:
+                    break
+        if not upcoming and want_dir:
+            # Retry without direction filter if user used a slightly different phrasing
+            for dep_min, ln, hs in raw_deps:
+                if want_line and ln.upper() != want_line:
+                    continue
+                diff = dep_min - now_min
+                if 0 <= diff <= 90:
+                    hh = (dep_min // 60) % 24
+                    mm = dep_min % 60
+                    upcoming.append((diff, ln, f"{hh:02d}:{mm:02d}", hs))
+                    if len(upcoming) >= 4:
+                        break
+        if not upcoming:
+            continue
+        dist_note = f" (ok. {round(dist_m)} m stąd)" if dist_m is not None else ""
+        post_code = f" {st['code']}" if st["code"] else ""
+        dep_strs = [
+            f"linia {ln} za {mins} min ({hhmm}, kier. {hs})"
+            if mins > 0
+            else f"linia {ln} teraz ({hhmm}, kier. {hs})"
+            for mins, ln, hhmm, hs in upcoming[:4]
+        ]
+        out_blocks.append(f"Przystanek {st['name']}{post_code}{dist_note}: " + "; ".join(dep_strs))
+        if len(out_blocks) >= 4:
+            break
+
+    if out_blocks:
+        return f"Najbliższe odjazdy WTP (stan na {now_dt.strftime('%H:%M')}):\n" + "\n".join(out_blocks)
+    first_stop = matched_stops[0][1]["name"]
+    ln_label = f" linii {want_line}" if want_line else ""
+    return f"W najbliższych 90 minutach nie ma zaplanowanych odjazdów{ln_label} z przystanku {first_stop}."
 
 
 async def run_warsaw_transit(
@@ -1432,75 +1636,29 @@ async def run_warsaw_transit(
     participant_identity: str | None = None,
     client: genai.Client | None = None,
 ) -> str:
-    """Look up live/scheduled Warsaw WTP departures by stop name or current iPhone GPS."""
-    api_key = os.environ.get("WTP_API_KEY", "").strip()
+    """Look up official scheduled Warsaw WTP departures via gtfs.ztm.waw.pl/last (with fast Search fallback)."""
     tz = get_user_timezone()
     now_dt = datetime.now(tz)
 
-    # If user didn't name a stop, try GPS from iPhone first.
+    # If user didn't name a stop, try iPhone GPS with a brisk 6s timeout so we never hang.
     lat: float | None = None
     lon: float | None = None
     if not stop_name.strip() and room is not None and participant_identity:
-        coords, _ = await fetch_device_coordinates(room, participant_identity)
+        coords, _ = await fetch_device_coordinates(room, participant_identity, timeout=6.0)
         if coords:
             lat = float(coords["lat"])
             lon = float(coords["lon"])
 
-    if api_key:
-        try:
-            async with aiohttp.ClientSession() as http:
-                stops = await _wtp_get_stops(http, api_key)
-                matched: list[dict[str, Any]] = []
-                if stop_name.strip():
-                    # Support optional post number like "Centrum 01"
-                    raw_q = stop_name.strip()
-                    post_match = re.search(r"\b(\d{2})\b$", raw_q)
-                    wanted_post = post_match.group(1) if post_match else ""
-                    base_name = _normalize_alias(raw_q[:post_match.start()].strip() if post_match else raw_q)
-                    exact = [s for s in stops if s["norm_name"] == base_name]
-                    candidates = exact or [s for s in stops if base_name and base_name in s["norm_name"]]
-                    if wanted_post:
-                        candidates = [s for s in candidates if s["slupek"] == wanted_post] or candidates
-                    if direction.strip():
-                        dir_norm = _normalize_alias(direction)
-                        dir_filtered = [s for s in candidates if dir_norm in _normalize_alias(s["direction"])]
-                        candidates = dir_filtered or candidates
-                    matched = candidates[:4]
-                elif lat is not None and lon is not None:
-                    with_dist = [
-                        (_haversine_m(lat, lon, s["lat"], s["lon"]), s)
-                        for s in stops
-                        if s["lat"] and s["lon"]
-                    ]
-                    with_dist.sort(key=lambda pair: pair[0])
-                    matched = [s for dist, s in with_dist[:4] if dist <= 800]
+    try:
+        gtfs_idx = await _get_gtfs_index(now_dt, max_wait_s=4.0)
+        if gtfs_idx is not None:
+            result = _query_gtfs_departures(gtfs_idx, stop_name, line, direction, lat, lon, now_dt)
+            if result:
+                return result
+    except Exception as exc:
+        logger.warning("WTP GTFS lookup failed (%r); falling back to web search", exc)
 
-                if not matched:
-                    if not stop_name.strip() and lat is None:
-                        return "Podaj proszę nazwę przystanku w Warszawie (np. Centrum, Rondo ONZ, Dworzec Wileński), a sprawdzę najbliższe odjazdy."
-                    return f"Nie znalazłam przystanku WTP pasującego do „{stop_name}”."
-
-                out_blocks: list[str] = []
-                for st in matched:
-                    deps = await _wtp_departures_for_post(http, api_key, st, line, now_dt)
-                    if not deps:
-                        continue
-                    dir_label = f" (kier. {st['direction']})" if st["direction"] else ""
-                    dep_strs = [
-                        f"linia {ln} za {mins} min ({hhmm}, kier. {kier})"
-                        if mins > 0
-                        else f"linia {ln} teraz ({hhmm}, kier. {kier})"
-                        for mins, ln, hhmm, kier in deps[:4]
-                    ]
-                    out_blocks.append(f"Przystanek {st['name']} {st['slupek']}{dir_label}: " + "; ".join(dep_strs))
-
-                if out_blocks:
-                    return f"Najbliższe odjazdy WTP (stan na {now_dt.strftime('%H:%M')}):\n" + "\n".join(out_blocks)
-                return f"W najbliższej godzinie nie ma zaplanowanych odjazdów z przystanku {matched[0]['name']}."
-        except Exception as exc:
-            logger.warning("WTP API lookup failed (%s); falling back to web search", exc)
-
-    # Fallback when WTP_API_KEY is not yet configured (or API hiccup): Google Search grounded query
+    # Fast fallback while GTFS is warming up on cold boot (or if ZTM feed is temporarily down)
     if not stop_name.strip() and lat is not None and lon is not None:
         try:
             geo = await _reverse_geocode_nominatim(lat, lon)
@@ -1508,17 +1666,17 @@ async def run_warsaw_transit(
             stop_name = addr.get("road") or addr.get("suburb") or "Warszawa"
         except Exception:
             stop_name = "Warszawa"
-    if not stop_name.strip():
-        return "Podaj proszę nazwę przystanku lub linii WTP w Warszawie (np. tramwaj 1 z przystanku Centrum), a sprawdzę odjazdy."
+    if not stop_name.strip() and not line.strip():
+        return "Podaj proszę nazwę przystanku lub numer linii WTP w Warszawie, a sprawdzę odjazdy."
     if client is None:
-        return "Brak klucza API WTP Warszawa (`WTP_API_KEY`) do sprawdzenia rozkładu."
+        return "Trwa ładowanie rozkładu WTP Warszawa, spróbuj proszę zapytać ponownie za kilka sekund."
 
+    q_stop = f" przystanek {stop_name}" if stop_name.strip() else " Warszawa"
     q_line = f" linia {line}" if line.strip() else ""
     q_dir = f" w kierunku {direction}" if direction.strip() else ""
     query = (
-        f"Aktualny rozkład jazdy WTP Warszawa na {format_polish_now()}: "
-        f"przystanek {stop_name}{q_line}{q_dir}. Podaj zwięźle po polsku (bez markdownu), "
-        "jakie linie stamtąd kursują i najbliższe orientacyjne odjazdy lub częstotliwość."
+        f"Aktualny rozkład jazdy WTP Warszawa na {format_polish_now()}:{q_stop}{q_line}{q_dir}. "
+        "Podaj zwięźle po polsku (bez markdownu), jaką ma trasę lub najbliższe odjazdy."
     )
     resp = await client.aio.models.generate_content(
         model=os.environ.get("QUICK_SEARCH_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
@@ -1529,7 +1687,7 @@ async def run_warsaw_transit(
         ),
     )
     text = (resp.text or "").strip()
-    return text or f"Nie udało się znaleźć aktualnego rozkładu dla przystanku {stop_name}."
+    return text or f"Nie udało się znaleźć aktualnego rozkładu dla{q_stop}{q_line}."
 
 
 # ---------------------------------------------------------------------------

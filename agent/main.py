@@ -72,6 +72,7 @@ from tools_extra import (
     run_scan_barcode,
     run_send_email,
     run_warsaw_transit,
+    start_gtfs_warmup_thread,
 )
 
 logger = logging.getLogger("visionclaw-agent")
@@ -1978,6 +1979,8 @@ def _start_idle_shutdown_watcher() -> None:
 
 if __name__ == "__main__":
     _start_idle_shutdown_watcher()
+    if "start" in sys.argv[1:]:
+        start_gtfs_warmup_thread()
     # Single-user deployment: 0 pre-forked idle processes shaves ~5s off cold start
     # on wake-on-connect, and generous load_threshold avoids false "Waiting for agent".
     cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, num_idle_processes=0, load_threshold=0.95))
