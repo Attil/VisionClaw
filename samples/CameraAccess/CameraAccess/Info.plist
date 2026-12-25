@@ -95,6 +95,8 @@
 	<string>This app looks up email addresses in your contacts when you ask the assistant to send an email by name.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>This app creates reminders when you ask the assistant to remind you about something.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Aplikacja używa lokalizacji GPS, aby na Twoje pytanie podać dokładny adres oraz najbliższe przystanki komunikacji miejskiej.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

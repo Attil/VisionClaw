@@ -8,11 +8,15 @@ primary_region = 'fra'
 [env]
   PORT = '8788'
   PUBLIC_BASE_URL = 'https://crazy-crayfish-gw.fly.dev'
-  STORE_PATH = '/tmp/gateway-store.json'
+  STORE_PATH = '/data/gateway-store.json'
   AGENT_MODEL = 'claude-sonnet-5'
   AGENT_EFFORT = 'none'
   QUICK_ANSWER_TIMEOUT_MS = '45000'
   FLY_AGENT_APP = 'crazy-crayfish'
+
+[mounts]
+  source = 'gw_data'
+  destination = '/data'
 
 [http_service]
   internal_port = 8788

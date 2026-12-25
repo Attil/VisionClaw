@@ -16,11 +16,14 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import html
 import imaplib
+import io
 import json
 import logging
+import math
 import os
 import re
 import smtplib
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -28,6 +31,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
+from PIL import Image, ImageOps
 from google import genai
 from google.genai import types as genai_types
 
@@ -867,3 +871,659 @@ async def run_read_email(uid: str = "") -> str:
     if not _resolve_imap_host() or not (os.environ.get("IMAP_USER") or os.environ.get("SMTP_USER")) or not (os.environ.get("IMAP_PASSWORD") or os.environ.get("SMTP_PASSWORD")):
         return "Odczyt skrzynki pocztowej nie jest jeszcze skonfigurowany."
     return await asyncio.to_thread(_imap_read_email_sync, uid or "", get_user_timezone())
+
+
+# ---------------------------------------------------------------------------
+# 5. Barcode / QR Scanner (pyzbar + Open Food Facts + Gemini Search fallback)
+# ---------------------------------------------------------------------------
+
+def _decode_barcodes_sync(image_b64: str) -> list[tuple[str, str]]:
+    """Decode barcodes and QR codes from a base64 JPEG frame.
+    Returns deduplicated list of (code_type, decoded_text)."""
+    try:
+        from pyzbar.pyzbar import decode as zbar_decode
+    except Exception as exc:
+        logger.warning("pyzbar unavailable: %s", exc)
+        return []
+
+    raw = base64.b64decode(image_b64)
+    img = Image.open(io.BytesIO(raw))
+    variants = [
+        img,
+        ImageOps.autocontrast(img.convert("L")),
+        img.rotate(90, expand=True),
+    ]
+    seen: set[tuple[str, str]] = set()
+    found: list[tuple[str, str]] = []
+    for variant in variants:
+        try:
+            items = zbar_decode(variant)
+        except Exception:
+            continue
+        for item in items:
+            code_type = (item.type or "UNKNOWN").upper()
+            text = (item.data or b"").decode("utf-8", errors="replace").strip()
+            if text and (code_type, text) not in seen:
+                seen.add((code_type, text))
+                found.append((code_type, text))
+        if found:
+            break
+    return found
+
+
+async def _lookup_open_food_facts(ean: str) -> str | None:
+    url = f"https://world.openfoodfacts.org/api/v2/product/{ean}.json"
+    headers = {"User-Agent": "VisionClaw-Assistive/1.0"}
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+    except Exception as exc:
+        logger.debug("Open Food Facts lookup failed for %s: %s", ean, exc)
+        return None
+
+    if data.get("status") != 1:
+        return None
+    p = data.get("product") or {}
+    name = (p.get("product_name_pl") or p.get("product_name") or "").strip()
+    brand = (p.get("brands") or "").strip()
+    qty = (p.get("quantity") or "").strip()
+    ingredients = (p.get("ingredients_text_pl") or p.get("ingredients_text") or "").strip()
+    allergens = [
+        a.split(":", 1)[-1].replace("-", " ")
+        for a in (p.get("allergens_tags") or [])
+        if isinstance(a, str)
+    ]
+    nutr = p.get("nutriments") or {}
+    kcal = nutr.get("energy-kcal_100g")
+    nutriscore = (p.get("nutriscore_grade") or "").strip().upper()
+
+    if not name and not brand:
+        return None
+    parts = [f"Produkt (kod {ean}): {name or 'bez nazwy'}"]
+    if brand:
+        parts.append(f"Marka: {brand}")
+    if qty:
+        parts.append(f"Waga/pojemność: {qty}")
+    if kcal is not None:
+        parts.append(f"Kaloryczność: ok. {round(float(kcal))} kcal na 100 g")
+    if nutriscore and nutriscore in ("A", "B", "C", "D", "E"):
+        parts.append(f"Nutri-Score: {nutriscore}")
+    if allergens:
+        parts.append("Alergeny: " + ", ".join(dict.fromkeys(allergens)))
+    if ingredients:
+        parts.append(f"Skład: {ingredients[:500]}")
+    return ". ".join(parts) + "."
+
+
+async def _vision_call_with_search_fallback(
+    client: genai.Client,
+    image_b64: str,
+    system_instruction: str,
+    prompt: str,
+    use_web_search: bool = True,
+) -> str:
+    image_bytes = base64.b64decode(image_b64)
+    model = os.environ.get("VISION_ANALYSIS_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash"
+
+    async def _call(with_search: bool) -> str:
+        tools = [genai_types.Tool(google_search=genai_types.GoogleSearch())] if with_search else None
+        config = genai_types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=tools,
+            thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
+        )
+        resp = await client.aio.models.generate_content(
+            model=model,
+            contents=[
+                genai_types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+            config=config,
+        )
+        return (resp.text or "").strip()
+
+    try:
+        return await _call(use_web_search)
+    except Exception as exc:
+        if use_web_search and ("429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc)):
+            logger.warning("vision search grounding hit 429; retrying without search")
+            return await _call(False)
+        raise
+
+
+async def run_scan_barcode(client: genai.Client, image_b64: str) -> str:
+    """Scan barcode or QR code from full-res frame and return Polish product/QR details."""
+    codes = await asyncio.to_thread(_decode_barcodes_sync, image_b64)
+    if codes:
+        code_type, code_value = codes[0]
+        logger.info("barcode decoded: type=%s value=%s", code_type, code_value[:80])
+        if code_type == "QRCODE":
+            if code_value.startswith(("http://", "https://")):
+                try:
+                    resp = await client.aio.models.generate_content(
+                        model=os.environ.get("VISION_ANALYSIS_MODEL", "gemini-3.5-flash").strip() or "gemini-3.5-flash",
+                        contents=(
+                            f"Użytkowniczka zeskanowała kod QR z adresem: {code_value}. "
+                            "Wyjaśnij krótko po polsku (bez markdownu), co to za strona lub produkt."
+                        ),
+                        config=genai_types.GenerateContentConfig(
+                            tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+                            thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
+                        ),
+                    )
+                    summary = (resp.text or "").strip()
+                    if summary:
+                        return f"Zeskanowano kod QR: {code_value}. {summary}"
+                except Exception:
+                    pass
+            return f"Zeskanowano kod QR. Zawartość: {code_value}"
+
+        # Numeric retail barcode (EAN-13, EAN-8, UPC-A, etc.)
+        if code_value.isdigit() and 8 <= len(code_value) <= 14:
+            off_info = await _lookup_open_food_facts(code_value)
+            if off_info:
+                return off_info
+
+        # Fallback: Google Search grounding for cosmetics, cat food, electronics, medicines, etc.
+        prompt = (
+            f"Odczytano kod kreskowy ({code_type}): {code_value}. "
+            "Wyszukaj ten kod w internecie i podaj po polsku (gotowe do przeczytania na głos, bez markdownu): "
+            "dokładną nazwę produktu, markę, gramaturę/pojemność oraz najważniejsze informacje o składzie lub zastosowaniu. "
+            "Jeśli na zdjęciu widać dodatkowe szczegóły (np. smak, wariant, datę ważności), uwzględnij je."
+        )
+        text = await _vision_call_with_search_fallback(
+            client, image_b64, _VISION_PROMPT, prompt, use_web_search=True
+        )
+        return text or f"Zeskanowano kod kreskowy {code_value}, ale nie znaleziono go w bazie produktów."
+
+    # Fallback when zbar couldn't lock onto bars: try Vision OCR for printed barcode digits / product info
+    fallback_prompt = (
+        "Nie udało się automatycznie odczytać pasków kodu kreskowego ani kodu QR. "
+        "Jeśli na zdjęciu wyraźnie widać cyfry pod kodem kreskowym (np. 13 cyfr EAN), przeczytaj je i wyszukaj produkt. "
+        "Jeśli kodu nie widać lub jest rozmazany/ucięty, powiedz wprost jak przybliżyć, wyprostować lub obrócić opakowanie, "
+        "żeby kod kreskowy znalazł się na środku kadru w dobrym świetle."
+    )
+    text = await _vision_call_with_search_fallback(
+        client, image_b64, _VISION_PROMPT, fallback_prompt, use_web_search=True
+    )
+    return text or "Nie widzę wyraźnego kodu kreskowego ani QR. Przybliż opakowanie na około 20 centymetrów i skieruj kod na środek kadru."
+
+
+# ---------------------------------------------------------------------------
+# 6. Medicine & Expiry Date Checker
+# ---------------------------------------------------------------------------
+
+_MEDICINE_PROMPT = """Jesteś bardzo ostrożną asystentką medyczno-wizualną osoby niewidomej. Odpowiadaj ZAWSZE po polsku, w czystej formie gotowej do przeczytania na głos (bez markdownu, bez gwiazdek).
+
+KRYTYCZNE ZASADY BEZPIECZEŃSTWA:
+1. NIGDY nie zgaduj nazwy leku, dawki (mg/ml), substancji czynnej ani daty ważności! Jeśli jakakolwiek cyfra lub litera jest rozmazana, ucięta albo zasłonięta — powiedz to WPROST i wskaż jak obrócić lub przybliżyć opakowanie/blister.
+2. Podaj najpierw to, co dokładnie widać na opakowaniu:
+   - pełną nazwę leku lub suplementu,
+   - substancję czynną i dawkę (np. 400 mg),
+   - postać (tabletki, kapsułki, syrop, maść),
+   - datę ważności (EXP / Termin ważności) jeśli jest widoczna — i wyraźnie porównaj ją z dzisiejszą datą, ostrzegając jeśli lek jest przeterminowany!
+3. Jeśli nazwa leku jest pewna i poproszono o ulotkę/dawkowanie, użyj wyszukiwania w Google, aby podać zwięźle z oficjalnej polskiej ulotki: na co jest ten lek, typowe dawkowanie dla dorosłych oraz najważniejsze ostrzeżenia. Zawsze krótko przypomnij, by w razie wątpliwości skonsultować dawkowanie z lekarzem lub farmaceutą."""
+
+
+async def run_check_medicine(
+    client: genai.Client,
+    image_b64: str,
+    question: str = "",
+    check_leaflet: bool = True,
+) -> str:
+    now_str = format_polish_now()
+    prompt = (
+        f"Dzisiejsza data: {now_str}\n"
+        f"Pytanie użytkowniczki: {question or 'Sprawdź dokładnie co to za lek, jaka dawka, data ważności i jak go stosować według ulotki.'}"
+    )
+    text = await _vision_call_with_search_fallback(
+        client, image_b64, _MEDICINE_PROMPT, prompt, use_web_search=check_leaflet
+    )
+    return text or "Nie udało się wyraźnie odczytać opakowania leku. Przybliż je w dobrym świetle i spróbuj jeszcze raz."
+
+
+# ---------------------------------------------------------------------------
+# 7. Outfit / Stains / Lights Check Before Leaving
+# ---------------------------------------------------------------------------
+
+async def run_check_outfit_or_room(
+    client: genai.Client,
+    image_b64: str,
+    focus: str = "outfit",
+) -> str:
+    profile = get_user_profile()
+    sys_prompt = _VISION_PROMPT + (f"\n\nProfil i preferencje użytkowniczki:\n{profile}" if profile else "")
+    mode = (focus or "outfit").strip().lower()
+    if mode in ("room", "lights", "mieszkanie", "swiatla", "światła"):
+        prompt = (
+            "Użytkowniczka sprawdza mieszkanie przed wyjściem. Oceń dokładnie to, co widać w kadrze: "
+            "1) czy świecą się jakieś światła lub lampy, "
+            "2) czy widać włączone urządzenia (np. diody na pralko-suszarce, pralce, telewizor, kuchenka, żelazko), "
+            "3) czy widać otwarte okno lub przeszkody na podłodze, "
+            "4) czy w kadrze widać zwierzęta domowe lub inne ważne szczegóły. Odpowiedz zwięźle i konkretnie po polsku."
+        )
+    else:
+        prompt = (
+            "Użytkowniczka sprawdza swój strój przed wyjściem (nie widzi lustra). Oceń rzeczowo, życzliwie i dokładnie: "
+            "1) czy na ubraniu widać jakieś plamy, zabrudzenia, nitki, zagniecenia lub kocią sierść (podaj dokładnie gdzie), "
+            "2) jakie są dokładne kolory i odcienie oraz czy dobrze ze sobą współgrają, "
+            "3) jak układają się fason, kołnierz, zapięcia, rękawy i proporcje sylwetki (z uwzględnieniem profilu użytkowniczki). "
+            "Jeśli czegoś nie widać w kadrze (np. butów lub dołu), powiedz krótko o tym."
+        )
+    text = await _vision_call_with_search_fallback(
+        client, image_b64, sys_prompt, prompt, use_web_search=False
+    )
+    return text or "Nie widzę wyraźnie kadru. Stań trochę dalej od lustra lub popraw oświetlenie i spróbuj ponownie."
+
+
+# ---------------------------------------------------------------------------
+# 8. Live Shopping Price & Quality Comparator
+# ---------------------------------------------------------------------------
+
+async def run_compare_product_price(
+    client: genai.Client,
+    image_b64: str,
+    question: str = "",
+) -> str:
+    # Opportunistically decode any visible barcode first for exact product matching.
+    codes = await asyncio.to_thread(_decode_barcodes_sync, image_b64)
+    barcode_hint = ""
+    if codes:
+        barcode_hint = f"\nWykryty kod z opakowania/metki ({codes[0][0]}): {codes[0][1]}"
+
+    profile = get_user_profile()
+    sys_prompt = (
+        _VISION_PROMPT
+        + "\n\nJesteś rzeczową doradczynią zakupową. Zawsze wyszukuj aktualne ceny w polskich sklepach "
+        "(Allegro, Zalando, Lounge by Zalando, eobuwie, Ceneo, IKEA, RTV Euro AGD) i dawaj uczciwą, "
+        "konkretną ocenę jakości wykonania (materiał, faktura, szwy, zapięcia) i opłacalności."
+        + (f"\n\nProfil i preferencje użytkowniczki:\n{profile}" if profile else "")
+    )
+    prompt = (
+        f"Użytkowniczka ogląda produkt i chce ocenić jego wygląd, jakość oraz porównać cenę w internecie.{barcode_hint}\n"
+        f"Dodatkowe pytanie / cena w sklepie: {question or 'Rozpoznaj dokładnie ten produkt, opisz detale wizualne i materiały, sprawdź aktualne ceny online w Polsce i oceń opłacalność.'}"
+    )
+    text = await _vision_call_with_search_fallback(
+        client, image_b64, sys_prompt, prompt, use_web_search=True
+    )
+    return text or "Nie udało się rozpoznać produktu. Zbliż metkę, logo lub kod kreskowy i spróbuj ponownie."
+
+
+# ---------------------------------------------------------------------------
+# 9. Location / Reverse Geocoding ("Gdzie jestem?") via iOS CoreLocation RPC
+# ---------------------------------------------------------------------------
+
+async def fetch_device_coordinates(
+    room: Any,
+    participant_identity: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Request GPS coordinates from iPhone via LiveKit RPC `location.current`.
+    Returns (coords_dict, error_message)."""
+    rpc_res = await _call_device_rpc(
+        room,
+        participant_identity,
+        "location.current",
+        {},
+        timeout=15.0,
+    )
+    if rpc_res is None:
+        return None, (
+            "Telefon nie udostępnił jeszcze funkcji lokalizacji GPS. "
+            "Aby sprawdzać dokładny adres, wgraj najnowszą wersję aplikacji VisionClaw na iPhone'a i zezwól na dostęp do lokalizacji."
+        )
+    if not rpc_res.get("ok"):
+        return None, str(rpc_res.get("error") or "Nie udało się pobrać lokalizacji z iPhone'a.")
+    lat = rpc_res.get("lat")
+    lon = rpc_res.get("lon")
+    if lat is None or lon is None:
+        return None, "iPhone nie zwrócił współrzędnych GPS."
+    return rpc_res, None
+
+
+async def _reverse_geocode_nominatim(lat: float, lon: float) -> dict[str, Any]:
+    url = "https://nominatim.openstreetmap.org/reverse"
+    params = {
+        "format": "jsonv2",
+        "lat": f"{lat:.6f}",
+        "lon": f"{lon:.6f}",
+        "zoom": "18",
+        "addressdetails": "1",
+        "accept-language": "pl",
+    }
+    headers = {"User-Agent": "VisionClaw-Assistive/1.0 (personal-assistive-app)"}
+    async with aiohttp.ClientSession() as http:
+        async with http.get(url, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Nominatim HTTP {resp.status}")
+            return await resp.json()
+
+
+async def run_get_current_location(room: Any, participant_identity: str | None) -> str:
+    coords, err = await fetch_device_coordinates(room, participant_identity)
+    if err or not coords:
+        return err or "Nie udało się ustalić lokalizacji."
+
+    lat = float(coords["lat"])
+    lon = float(coords["lon"])
+    acc = coords.get("accuracy_m")
+    try:
+        geo = await _reverse_geocode_nominatim(lat, lon)
+    except Exception as exc:
+        logger.warning("Reverse geocoding failed: %s", exc)
+        return f"Mam Twoje współrzędne GPS ({lat:.5f}, {lon:.5f}), ale nie udało się pobrać nazwy ulicy."
+
+    addr = geo.get("address") or {}
+    road = (addr.get("road") or addr.get("pedestrian") or addr.get("footway") or "").strip()
+    house = (addr.get("house_number") or "").strip()
+    suburb = (addr.get("quarter") or addr.get("suburb") or addr.get("neighbourhood") or "").strip()
+    city = (addr.get("city") or addr.get("town") or addr.get("village") or "").strip()
+    poi = (geo.get("name") or "").strip()
+
+    street_part = f"{road} {house}".strip() if road else ""
+    parts = [p for p in [street_part, suburb, city] if p]
+    location_line = ", ".join(parts) if parts else (geo.get("display_name") or f"{lat:.5f}, {lon:.5f}")
+
+    extra = []
+    if poi and poi.lower() not in location_line.lower():
+        extra.append(f"w pobliżu obiektu: {poi}")
+    if acc is not None:
+        try:
+            extra.append(f"dokładność GPS około {round(float(acc))} metrów")
+        except Exception:
+            pass
+    suffix = f" ({'; '.join(extra)})" if extra else ""
+    return f"Jesteś w okolicy: {location_line}{suffix}."
+
+
+# ---------------------------------------------------------------------------
+# 10. Warsaw Public Transit (WTP / api.um.warszawa.pl + Search fallback)
+# ---------------------------------------------------------------------------
+
+_WTP_STOPS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_WTP_STOPS_TTL_S = 12 * 3600
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+async def _wtp_get_stops(http: aiohttp.ClientSession, api_key: str) -> list[dict[str, Any]]:
+    global _WTP_STOPS_CACHE
+    now = time.monotonic()
+    if _WTP_STOPS_CACHE and (now - _WTP_STOPS_CACHE[0]) < _WTP_STOPS_TTL_S:
+        return _WTP_STOPS_CACHE[1]
+
+    url = "https://api.um.warszawa.pl/api/action/dbstore_get/"
+    params = {"id": "ab75c33d-3a26-4342-b36a-6e5fef0a3ac3", "apikey": api_key}
+    async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        data = await resp.json()
+
+    raw_rows = data.get("result")
+    if not isinstance(raw_rows, list):
+        raise RuntimeError(f"WTP API zwróciło nieoczekiwaną odpowiedź: {str(raw_rows)[:120]}")
+
+    stops: list[dict[str, Any]] = []
+    for row in raw_rows:
+        vals = {item.get("key"): item.get("value") for item in (row.get("values") or [])}
+        name = (vals.get("nazwa_zespolu") or "").strip()
+        zespol = (vals.get("zespol") or "").strip()
+        slupek = (vals.get("slupek") or "").strip()
+        if not name or not zespol or not slupek:
+            continue
+        try:
+            lat = float(vals.get("szer_geo"))
+            lon = float(vals.get("dlug_geo"))
+        except Exception:
+            lat, lon = 0.0, 0.0
+        stops.append({
+            "name": name,
+            "norm_name": _normalize_alias(name),
+            "zespol": zespol,
+            "slupek": slupek,
+            "direction": (vals.get("kierunek") or "").strip(),
+            "lat": lat,
+            "lon": lon,
+        })
+    _WTP_STOPS_CACHE = (now, stops)
+    return stops
+
+
+async def _wtp_departures_for_post(
+    http: aiohttp.ClientSession,
+    api_key: str,
+    stop: dict[str, Any],
+    filter_line: str,
+    now_dt: datetime,
+) -> list[tuple[int, str, str, str]]:
+    """Return list of (minutes_away, line, hhmm, direction) within next 60 min."""
+    lines_url = "https://api.um.warszawa.pl/api/action/dbtimetable_get/"
+    params_lines = {
+        "id": "88cd555f-6f31-43ca-9de4-66c479ad5942",
+        "busstopId": stop["zespol"],
+        "busstopNr": stop["slupek"],
+        "apikey": api_key,
+    }
+    async with http.get(lines_url, params=params_lines, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        ldata = await resp.json()
+    raw_lines = ldata.get("result") or []
+    lines: list[str] = []
+    if isinstance(raw_lines, list):
+        for entry in raw_lines:
+            for kv in entry.get("values") or []:
+                if kv.get("key") == "linia" and kv.get("value"):
+                    lines.append(str(kv["value"]).strip())
+
+    want_line = filter_line.strip().upper()
+    if want_line:
+        lines = [ln for ln in lines if ln.upper() == want_line]
+    else:
+        lines = lines[:8]  # cap parallel timetable requests per post
+
+    now_sec = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    upcoming: list[tuple[int, str, str, str]] = []
+
+    async def _fetch_line(ln: str) -> None:
+        p = {
+            "id": "e923fa0e-d96c-43f9-ae6e-60518c9f3238",
+            "busstopId": stop["zespol"],
+            "busstopNr": stop["slupek"],
+            "line": ln,
+            "apikey": api_key,
+        }
+        try:
+            async with http.get(lines_url, params=p, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                tdata = await r.json()
+        except Exception:
+            return
+        rows = tdata.get("result") or []
+        if not isinstance(rows, list):
+            return
+        for row in rows:
+            vals = {kv.get("key"): kv.get("value") for kv in (row.get("values") or [])}
+            czas = (vals.get("czas") or "").strip()
+            kierunek = (vals.get("kierunek") or stop["direction"] or "").strip()
+            parts = czas.split(":")
+            if len(parts) < 2:
+                continue
+            try:
+                hh, mm = int(parts[0]), int(parts[1])
+                ss = int(parts[2]) if len(parts) >= 3 else 0
+            except ValueError:
+                continue
+            dep_sec = hh * 3600 + mm * 60 + ss
+            diff_min = (dep_sec - now_sec) // 60
+            if 0 <= diff_min <= 60:
+                disp_h = hh % 24
+                upcoming.append((diff_min, ln, f"{disp_h:02d}:{mm:02d}", kierunek))
+
+    await asyncio.gather(*(_fetch_line(ln) for ln in lines))
+    upcoming.sort(key=lambda x: x[0])
+    return upcoming[:8]
+
+
+async def run_warsaw_transit(
+    stop_name: str = "",
+    line: str = "",
+    direction: str = "",
+    room: Any = None,
+    participant_identity: str | None = None,
+    client: genai.Client | None = None,
+) -> str:
+    """Look up live/scheduled Warsaw WTP departures by stop name or current iPhone GPS."""
+    api_key = os.environ.get("WTP_API_KEY", "").strip()
+    tz = get_user_timezone()
+    now_dt = datetime.now(tz)
+
+    # If user didn't name a stop, try GPS from iPhone first.
+    lat: float | None = None
+    lon: float | None = None
+    if not stop_name.strip() and room is not None and participant_identity:
+        coords, _ = await fetch_device_coordinates(room, participant_identity)
+        if coords:
+            lat = float(coords["lat"])
+            lon = float(coords["lon"])
+
+    if api_key:
+        try:
+            async with aiohttp.ClientSession() as http:
+                stops = await _wtp_get_stops(http, api_key)
+                matched: list[dict[str, Any]] = []
+                if stop_name.strip():
+                    # Support optional post number like "Centrum 01"
+                    raw_q = stop_name.strip()
+                    post_match = re.search(r"\b(\d{2})\b$", raw_q)
+                    wanted_post = post_match.group(1) if post_match else ""
+                    base_name = _normalize_alias(raw_q[:post_match.start()].strip() if post_match else raw_q)
+                    exact = [s for s in stops if s["norm_name"] == base_name]
+                    candidates = exact or [s for s in stops if base_name and base_name in s["norm_name"]]
+                    if wanted_post:
+                        candidates = [s for s in candidates if s["slupek"] == wanted_post] or candidates
+                    if direction.strip():
+                        dir_norm = _normalize_alias(direction)
+                        dir_filtered = [s for s in candidates if dir_norm in _normalize_alias(s["direction"])]
+                        candidates = dir_filtered or candidates
+                    matched = candidates[:4]
+                elif lat is not None and lon is not None:
+                    with_dist = [
+                        (_haversine_m(lat, lon, s["lat"], s["lon"]), s)
+                        for s in stops
+                        if s["lat"] and s["lon"]
+                    ]
+                    with_dist.sort(key=lambda pair: pair[0])
+                    matched = [s for dist, s in with_dist[:4] if dist <= 800]
+
+                if not matched:
+                    if not stop_name.strip() and lat is None:
+                        return "Podaj proszę nazwę przystanku w Warszawie (np. Centrum, Rondo ONZ, Dworzec Wileński), a sprawdzę najbliższe odjazdy."
+                    return f"Nie znalazłam przystanku WTP pasującego do „{stop_name}”."
+
+                out_blocks: list[str] = []
+                for st in matched:
+                    deps = await _wtp_departures_for_post(http, api_key, st, line, now_dt)
+                    if not deps:
+                        continue
+                    dir_label = f" (kier. {st['direction']})" if st["direction"] else ""
+                    dep_strs = [
+                        f"linia {ln} za {mins} min ({hhmm}, kier. {kier})"
+                        if mins > 0
+                        else f"linia {ln} teraz ({hhmm}, kier. {kier})"
+                        for mins, ln, hhmm, kier in deps[:4]
+                    ]
+                    out_blocks.append(f"Przystanek {st['name']} {st['slupek']}{dir_label}: " + "; ".join(dep_strs))
+
+                if out_blocks:
+                    return f"Najbliższe odjazdy WTP (stan na {now_dt.strftime('%H:%M')}):\n" + "\n".join(out_blocks)
+                return f"W najbliższej godzinie nie ma zaplanowanych odjazdów z przystanku {matched[0]['name']}."
+        except Exception as exc:
+            logger.warning("WTP API lookup failed (%s); falling back to web search", exc)
+
+    # Fallback when WTP_API_KEY is not yet configured (or API hiccup): Google Search grounded query
+    if not stop_name.strip() and lat is not None and lon is not None:
+        try:
+            geo = await _reverse_geocode_nominatim(lat, lon)
+            addr = geo.get("address") or {}
+            stop_name = addr.get("road") or addr.get("suburb") or "Warszawa"
+        except Exception:
+            stop_name = "Warszawa"
+    if not stop_name.strip():
+        return "Podaj proszę nazwę przystanku lub linii WTP w Warszawie (np. tramwaj 1 z przystanku Centrum), a sprawdzę odjazdy."
+    if client is None:
+        return "Brak klucza API WTP Warszawa (`WTP_API_KEY`) do sprawdzenia rozkładu."
+
+    q_line = f" linia {line}" if line.strip() else ""
+    q_dir = f" w kierunku {direction}" if direction.strip() else ""
+    query = (
+        f"Aktualny rozkład jazdy WTP Warszawa na {format_polish_now()}: "
+        f"przystanek {stop_name}{q_line}{q_dir}. Podaj zwięźle po polsku (bez markdownu), "
+        "jakie linie stamtąd kursują i najbliższe orientacyjne odjazdy lub częstotliwość."
+    )
+    resp = await client.aio.models.generate_content(
+        model=os.environ.get("QUICK_SEARCH_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+        contents=query,
+        config=genai_types.GenerateContentConfig(
+            tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+            thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
+        ),
+    )
+    text = (resp.text or "").strip()
+    return text or f"Nie udało się znaleźć aktualnego rozkładu dla przystanku {stop_name}."
+
+
+# ---------------------------------------------------------------------------
+# 11. Built-in Capabilities & Voice Commands Guide ("Jakie masz funkcje?")
+# ---------------------------------------------------------------------------
+
+_CAPABILITIES_OVERVIEW = (
+    "Mogę Ci pomóc w dziewięciu głównych obszarach. "
+    "Po pierwsze: opis otoczenia i czytanie na żywo z okularów albo kamery, w tym dokładna analiza zdjęć i drobnego druku. "
+    "Po drugie: skaner kodów kreskowych i kodów QR — powiem co to za produkt, jaki ma skład, wagę i alergeny. "
+    "Po trzecie: sprawdzanie leków, dawek, dat ważności i oficjalnych ulotek. "
+    "Po czwarte: kontrola stroju przed wyjściem — plamy, kocia sierść, kolory — albo sprawdzenie, czy światła w pokoju są zgaszone. "
+    "Po piąte: porównywarka cen i jakości podczas zakupów na Allegro, Zalando, eobuwie i w innych sklepach. "
+    "Po szóste: trwała pamięć i pamięć wizualna — możesz poprosić, żebym zapamiętała fakt, notatkę, listę zakupów albo miejsce, gdzie odłożyłaś przedmiot. "
+    "Po siódme: poczta Gmail i Kalendarz — czytam najnowsze maile, wysyłam maile po potwierdzeniu oraz sprawdzam i dopisuję wydarzenia w Kalendarzu. "
+    "Po ósme: rozkład jazdy WTP Warszawa na żywo oraz sprawdzanie dokładnego adresu GPS, gdzie jesteś. "
+    "Po dziewiąte: szybkie wyszukiwanie aktualnych informacji w internecie, na przykład pogody czy godzin otwarcia. "
+    "Powiedz, o której z tych funkcji chcesz usłyszeć dokładniej z przykładami komend."
+)
+
+_CAPABILITIES_TOPICS: dict[str, str] = {
+    "skaner": "Skaner kodów kreskowych i QR: skieruj kod z opakowania na środek kadru w odległości około 20 centymetrów i powiedz na przykład: Zeskanuj kod kreskowy, albo Sprawdź ten kod QR. Odczytam nazwę produktu, markę, gramaturę, skład i alergeny.",
+    "lek": "Sprawdzanie leków i ulotek: pokaż opakowanie albo blister z datą ważności i powiedz: Sprawdź ten lek, albo Przeczytaj datę ważności i ulotkę tego leku. Podam nazwę, dawkę, termin ważności i zwięzłe informacje z polskiej ulotki.",
+    "stroj": "Kontrola stroju i mieszkania przed wyjściem: stań przed lustrem i powiedz: Sprawdź mój strój przed wyjściem, albo Czy mam plamy lub sierść na ubraniu. Przed wyjściem z pokoju możesz też powiedzieć: Sprawdź, czy zgasiłam światła w pokoju.",
+    "zakupy": "Porównywarka cen i jakości: pokaż metkę, pudełko albo produkt w sklepie i powiedz: Ile to kosztuje w internecie, albo Oceń jakość i sprawdź cenę na Allegro i Zalando. Podam materiały, detale oraz aktualne ceny online.",
+    "pamiec": "Trwała pamięć i pamięć wizualna: powiedz Zapamiętaj, że... a zapiszę to na stałe między rozmowami, na przykład ulubiony przystanek albo ważną datę. Gdy coś odkładasz, spójrz na to i powiedz: Zapamiętaj, gdzie położyłam klucze. Później zapytaj: Gdzie położyłam klucze. Działają też listy, na przykład: Dodaj mleko do listy zakupów.",
+    "poczta": "Poczta Gmail i Kalendarz: powiedz Jaki mam najnowszy mail, Przeczytaj nieprzeczytane maile, albo Wyślij maila do wybranej osoby — przed wysyłką zawsze przeczytam odbiorcę, temat i treść i poproszę o potwierdzenie. Do Kalendarza powiedz: Co mam jutro w kalendarzu, albo Dopisz wizytę u dentysty we wtorek o 14.",
+    "kalendarz": "Kalendarz iPhone'a: powiedz Co mam dzisiaj w kalendarzu, Co mam w tym tygodniu, albo Dodaj do kalendarza basen w piątek o 18.",
+    "rozklad": "Rozkład jazdy WTP Warszawa: powiedz Za ile mam tramwaj z wybranego przystanku, albo Jakie autobusy odjeżdżają z mojego przystanku. Jeśli masz zapisany ulubiony przystanek w pamięci, wystarczy powiedzieć z mojego przystanku.",
+    "lokalizacja": "Sprawdzanie gdzie jesteś: powiedz Gdzie dokładnie jestem, albo Pod jakim adresem się znajduję. Podam ulicę, numer budynku i dzielnicę na podstawie GPS z iPhone'a.",
+}
+
+
+def get_capabilities_guide(topic: str = "") -> str:
+    raw = _normalize_alias(topic or "")
+    if not raw or raw in ("wszystko", "all", "ogolnie", "lista", "pomoc", "funkcje"):
+        return _CAPABILITIES_OVERVIEW
+    keyword_map = [
+        (("kod", "skan", "qr", "ean", "kresk"), "skaner"),
+        (("lek", "ulotk", "dawk", "wazn", "tablet"), "lek"),
+        (("stroj", "ubran", "plam", "swiatl", "wyjsc", "pokoj", "lustr"), "stroj"),
+        (("cen", "porown", "sklep", "zakup", "allegro", "zalando", "produkt"), "zakupy"),
+        (("pami", "gdzie poloz", "odloz", "notat", "list", "zapamiet"), "pamiec"),
+        (("mail", "poczt", "skrzynk", "wiadom"), "poczta"),
+        (("kalendar", "wydarzen", "spotkan", "termin"), "kalendarz"),
+        (("rozklad", "tramwaj", "autobus", "metro", "przystan", "wtp", "dojazd"), "rozklad"),
+        (("gdzie jestem", "lokaliz", "gps", "adres", "ulic"), "lokalizacja"),
+    ]
+    for keys, target in keyword_map:
+        if any(k in raw for k in keys):
+            return _CAPABILITIES_TOPICS[target]
+    return _CAPABILITIES_OVERVIEW

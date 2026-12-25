@@ -1,5 +1,6 @@
 import AVFoundation
 import Contacts
+import CoreLocation
 import EventKit
 import Foundation
 import LiveKit
@@ -598,6 +599,9 @@ final class LiveKitSession: NSObject, ObservableObject {
       try? await room.registerRpcMethod("contacts.lookup") { data in
         await DeviceToolsBridge.lookupContacts(payload: data.payload)
       }
+      try? await room.registerRpcMethod("location.current") { _ in
+        await DeviceToolsBridge.getCurrentLocation()
+      }
     }
   }
 
@@ -986,5 +990,134 @@ enum DeviceToolsBridge {
     }
 
     return jsonString(["ok": true, "matches": Array(matches.prefix(10))])
+  }
+
+  static func getCurrentLocation() async -> String {
+    let fetcher = await MainActor.run { OneShotLocationFetcher() }
+    return await fetcher.fetch(timeoutSeconds: 12)
+  }
+}
+
+/// One-shot CoreLocation helper on MainActor for LiveKit RPC `location.current`.
+@MainActor
+private final class OneShotLocationFetcher: NSObject, CLLocationManagerDelegate {
+  private let manager = CLLocationManager()
+  private var continuation: CheckedContinuation<String, Never>?
+  private var timeoutTask: Task<Void, Never>?
+
+  private static func jsonString(_ object: [String: Any]) -> String {
+    guard let data = try? JSONSerialization.data(withJSONObject: object),
+          let text = String(data: data, encoding: .utf8) else {
+      return "{\"ok\":false,\"error\":\"serialization_failed\"}"
+    }
+    return text
+  }
+
+  func fetch(timeoutSeconds: Double) async -> String {
+    manager.delegate = self
+    manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+
+    let status = manager.authorizationStatus
+    if status == .denied || status == .restricted {
+      manager.delegate = nil
+      return Self.jsonString([
+        "ok": false,
+        "error": "Brak uprawnień do Lokalizacji na iPhonie. Włącz dostęp w Ustawieniach iOS w sekcji Prywatność, Usługi lokalizacji, VisionClaw.",
+      ])
+    }
+
+    if (status == .authorizedWhenInUse || status == .authorizedAlways),
+       let cached = manager.location,
+       abs(cached.timestamp.timeIntervalSinceNow) < 30,
+       cached.horizontalAccuracy > 0,
+       cached.horizontalAccuracy <= 100 {
+      manager.delegate = nil
+      return Self.jsonString([
+        "ok": true,
+        "lat": cached.coordinate.latitude,
+        "lon": cached.coordinate.longitude,
+        "accuracy_m": cached.horizontalAccuracy,
+      ])
+    }
+
+    return await withCheckedContinuation { cont in
+      self.continuation = cont
+      self.timeoutTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+        self?.finish(Self.jsonString([
+          "ok": false,
+          "error": "Nie udało się złapać sygnału GPS na czas. Spróbuj ponownie za chwilę lub podejdź bliżej okna.",
+        ]))
+      }
+
+      if status == .notDetermined {
+        manager.requestWhenInUseAuthorization()
+      } else {
+        manager.requestLocation()
+      }
+    }
+  }
+
+  private func finish(_ result: String) {
+    guard let cont = continuation else { return }
+    continuation = nil
+    timeoutTask?.cancel()
+    timeoutTask = nil
+    manager.stopUpdatingLocation()
+    manager.delegate = nil
+    cont.resume(returning: result)
+  }
+
+  private func handleAuthorizationChange() {
+    guard continuation != nil else { return }
+    switch manager.authorizationStatus {
+    case .authorizedWhenInUse, .authorizedAlways:
+      manager.requestLocation()
+    case .denied, .restricted:
+      finish(Self.jsonString([
+        "ok": false,
+        "error": "Odmówiono dostępu do Lokalizacji na iPhonie. Możesz go włączyć później w Ustawieniach iOS.",
+      ]))
+    case .notDetermined:
+      break
+    @unknown default:
+      break
+    }
+  }
+
+  private func handleLocation(lat: Double, lon: Double, accuracy: Double) {
+    finish(Self.jsonString([
+      "ok": true,
+      "lat": lat,
+      "lon": lon,
+      "accuracy_m": accuracy,
+    ]))
+  }
+
+  private func handleError(_ description: String) {
+    finish(Self.jsonString([
+      "ok": false,
+      "error": "Błąd odczytu GPS: \(description)",
+    ]))
+  }
+
+  nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    Task { @MainActor in self.handleAuthorizationChange() }
+  }
+
+  nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard let loc = locations.last else { return }
+    let lat = loc.coordinate.latitude
+    let lon = loc.coordinate.longitude
+    let acc = loc.horizontalAccuracy
+    Task { @MainActor in self.handleLocation(lat: lat, lon: lon, accuracy: acc) }
+  }
+
+  nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    if (error as? CLError)?.code == .locationUnknown {
+      return
+    }
+    let desc = error.localizedDescription
+    Task { @MainActor in self.handleError(desc) }
   }
 }

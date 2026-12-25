@@ -3,6 +3,7 @@ livekit-plugins-openai>=1.0
 livekit-plugins-google>=1.0
 google-genai>=1.0
 Pillow>=10.0
+pyzbar>=0.1.9
 aiohttp>=3.9
 caldav>=1.4
 tzdata>=2024.1

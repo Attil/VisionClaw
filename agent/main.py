@@ -28,6 +28,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -57,13 +58,20 @@ from openai.types.beta.realtime.session import TurnDetection
 
 from tools_extra import (
     format_polish_now,
+    get_capabilities_guide,
     get_user_profile,
     run_analyze_photo,
+    run_check_medicine,
+    run_check_outfit_or_room,
+    run_compare_product_price,
     run_create_calendar_event,
+    run_get_current_location,
     run_list_calendar_events,
     run_list_emails,
     run_read_email,
+    run_scan_barcode,
     run_send_email,
+    run_warsaw_transit,
 )
 
 logger = logging.getLogger("visionclaw-agent")
@@ -77,7 +85,16 @@ Odpowiadaj naturalnie, życzliwie i zwięźle po polsku, chyba że użytkowniczk
 Widzisz obraz na żywo z kamery. Na pytania o otoczenie, przedmioty, etykiety i ubrania odpowiadaj bezpośrednio na podstawie tego, co widzisz.
 
 Do szybkiego sprawdzenia aktualnych faktów (pogoda, godziny otwarcia, wiadomości, ceny) używaj narzędzia quick_search.
-Do dokładnego odczytania drobnego druku, etykiety, leku, ulotki, daty ważności, paragonu albo szczegółowej analizy widocznego przedmiotu/ubrania (w tym sprawdzenia informacji o produkcie w internecie) używaj narzędzia analyze_photo — pobiera ono aktualną klatkę w pełnej rozdzielczości.
+Do dokładnego odczytania drobnego druku, etykiety, paragonu albo szczegółowej analizy widocznego przedmiotu/ubrania (w tym sprawdzenia informacji o produkcie w internecie) używaj narzędzia analyze_photo — pobiera ono aktualną klatkę w pełnej rozdzielczości.
+Do skanowania kodów kreskowych i kodów QR z opakowań lub metek używaj narzędzia scan_barcode.
+Do sprawdzania leków, dawek, dat ważności i oficjalnych polskich ulotek (z absolutnym zakazem zgadywania) używaj narzędzia check_medicine.
+Do kontroli stroju przed wyjściem (plamy, kocia sierść, kolory, fason) używaj narzędzia check_outfit_or_room z focus="outfit", a do sprawdzenia pokoju i świateł przed wyjściem używaj check_outfit_or_room z focus="room".
+Do porównywania cen produktu ze sklepu z ofertami online w Polsce oraz oceny jakości wykonania używaj narzędzia compare_product_price.
+Do trwałego zapamiętywania faktów, preferencji, ważnych dat lub ulubionych przystanków między rozmowami („zapamiętaj, że…”) używaj remember_fact oraz forget_fact.
+Do pamięci wizualnej odłożonych przedmiotów („zapamiętaj, gdzie położyłam klucze” / „gdzie położyłam okulary?”) używaj remember_object_location oraz find_object_location.
+Do rozkładu jazdy i najbliższych odjazdów komunikacji miejskiej WTP Warszawa używaj warsaw_transit (jeśli użytkowniczka powie „z mojego przystanku”, sprawdź zapisany przystanek w zapamiętanych faktach albo wywołaj z pustym stop_name, by użyć GPS).
+Do sprawdzania dokładnego adresu i dzielnicy na podstawie GPS z iPhone'a („gdzie dokładnie jestem?”) używaj get_current_location.
+Gdy użytkowniczka zapyta „jakie masz funkcje?”, „co potrafisz?”, „w czym możesz pomóc?” albo „jak uruchomić funkcję X?”, używaj narzędzia list_capabilities i opowiedz naturalnie po polsku.
 Do sprawdzania i dodawania wydarzeń w kalendarzu używaj list_calendar_events oraz create_calendar_event (w razie potrzeby sprawdź aktualną datę narzędziem get_current_datetime).
 Do sprawdzania i czytania skrzynki e-mail (najnowsze wiadomości, nieprzeczytane, wyszukiwanie od konkretnego nadawcy) używaj list_emails oraz read_email.
 Do wysyłania wiadomości e-mail używaj send_email. WAŻNE: gdy użytkowniczka mówi, do kogo wysłać maila po imieniu lub relacji (np. „do Damiana”, „do syna”, „do Kasi”), NIE proś jej najpierw o dyktowanie ani literowanie adresu e-mail — od razu przekaż samo imię w polu `to` (np. `to="Damian"`) przy `confirmed=false`, bo narzędzie samo wyszukuje adres w książce adresowej i Kontaktach na iPhonie. KRYTYCZNA ZASADA BEZPIECZEŃSTWA: przed wysłaniem maila ZAWSZE wywołaj najpierw send_email z confirmed=false, przeczytaj na głos znalezionego odbiorcę, temat i pełną treść i zapytaj użytkowniczkę o wyraźne potwierdzenie; dopiero po jej wyraźnym „tak, wyślij” wywołaj send_email z confirmed=true.
@@ -497,6 +514,291 @@ async def read_email(
         return f"Nie udało się odczytać wiadomości e-mail: {exc}"
     ctx.userdata.tracer.emit("agent_action", tool="read_email", uid=uid)
     return res
+
+
+@function_tool
+async def scan_barcode(ctx: RunContext[Userdata]) -> str:
+    """Scan a barcode (EAN/UPC) or QR code from the current full-resolution camera frame
+    and return Polish product details (name, brand, weight, ingredients, allergens) or QR info."""
+    t0 = time.monotonic()
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie żadnego obrazu z kamery. Skieruj okulary lub telefon na kod i spróbuj ponownie."
+    try:
+        res = await run_scan_barcode(_get_search_client(), image_b64=image_b64)
+    except Exception:
+        logger.exception("scan_barcode failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="scan_barcode", error=True)
+        return "Nie udało się zeskanować kodu. Przybliż opakowanie i spróbuj jeszcze raz."
+    ctx.userdata.tracer.emit("agent_action", tool="scan_barcode", latency_s=round(time.monotonic() - t0, 2))
+    return res
+
+
+@function_tool
+async def check_medicine(
+    ctx: RunContext[Userdata],
+    question: str = "",
+    check_leaflet: bool = True,
+) -> str:
+    """Inspect a medicine package or blister from the full-resolution camera frame: read exact
+    name, active substance, dosage, expiry date (compared against today), and optionally look up
+    concise official Polish leaflet dosage and warnings. Never guesses blurred digits."""
+    t0 = time.monotonic()
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie żadnego obrazu z kamery. Pokaż opakowanie leku i spróbuj ponownie."
+    try:
+        res = await run_check_medicine(
+            _get_search_client(),
+            image_b64=image_b64,
+            question=question,
+            check_leaflet=check_leaflet,
+        )
+    except Exception:
+        logger.exception("check_medicine failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="check_medicine", error=True)
+        return "Nie udało się sprawdzić opakowania leku. Spróbuj przybliżyć je w dobrym świetle."
+    ctx.userdata.tracer.emit("agent_action", tool="check_medicine", latency_s=round(time.monotonic() - t0, 2))
+    return res
+
+
+@function_tool
+async def check_outfit_or_room(
+    ctx: RunContext[Userdata],
+    focus: str = "outfit",
+) -> str:
+    """Inspect the user's outfit before leaving (focus='outfit': stains, pet hair, colors, fit)
+    or inspect the room before leaving (focus='room': lights left on, active appliances, open
+    windows, floor obstacles)."""
+    t0 = time.monotonic()
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie obrazu z kamery. Włącz podgląd z okularów lub telefonu i spróbuj ponownie."
+    try:
+        res = await run_check_outfit_or_room(
+            _get_search_client(),
+            image_b64=image_b64,
+            focus=focus,
+        )
+    except Exception:
+        logger.exception("check_outfit_or_room failed: user=%s focus=%r", ctx.userdata.user_id, focus)
+        ctx.userdata.tracer.emit("agent_action", tool="check_outfit_or_room", focus=focus, error=True)
+        return "Nie udało się ocenić kadru. Popraw światło i spróbuj jeszcze raz."
+    ctx.userdata.tracer.emit("agent_action", tool="check_outfit_or_room", focus=focus, latency_s=round(time.monotonic() - t0, 2))
+    return res
+
+
+@function_tool
+async def compare_product_price(
+    ctx: RunContext[Userdata],
+    question: str = "",
+) -> str:
+    """Inspect a product visible on camera (auto-scanning any visible barcode), describe its
+    visual details, materials and build quality, and compare current online prices in Polish
+    stores (Allegro, Zalando, eobuwie, Ceneo, etc.)."""
+    t0 = time.monotonic()
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie obrazu z kamery. Skieruj kamerę na produkt lub metkę i spróbuj ponownie."
+    try:
+        res = await run_compare_product_price(
+            _get_search_client(),
+            image_b64=image_b64,
+            question=question,
+        )
+    except Exception:
+        logger.exception("compare_product_price failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="compare_product_price", error=True)
+        return "Nie udało się porównać ceny produktu. Zbliż metkę lub kod kreskowy i spróbuj ponownie."
+    ctx.userdata.tracer.emit("agent_action", tool="compare_product_price", latency_s=round(time.monotonic() - t0, 2))
+    return res
+
+
+@function_tool
+async def remember_fact(ctx: RunContext[Userdata], fact: str) -> str:
+    """Save a permanent personal fact, preference, favorite bus stop, important date, or rule
+    into long-term persistent memory across future calls. Use when the user says 'zapamiętaj, że...'."""
+    cleaned = (fact or "").strip()
+    if not cleaned:
+        return "Powiedz proszę dokładnie, co mam zapamiętać."
+    try:
+        body = await _notes_call("POST", ctx.userdata.user_id, {"text": cleaned, "tag": "memory"})
+        if body.get("status") != 201:
+            raise RuntimeError(f"gateway returned {body.get('status')}")
+    except Exception:
+        logger.exception("remember_fact failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="remember_fact", error=True)
+        return "Nie udało się zapisać tej informacji w trwałej pamięci. Spróbuj ponownie."
+    ctx.userdata.tracer.emit("agent_action", tool="remember_fact", text=cleaned[:200])
+    return f"Zapamiętałam na stałe: {cleaned}."
+
+
+@function_tool
+async def forget_fact(ctx: RunContext[Userdata], match: str) -> str:
+    """Remove a previously remembered permanent fact matching `match` from long-term memory."""
+    cleaned = (match or "").strip()
+    if not cleaned:
+        return "Powiedz proszę, który zapamiętany fakt mam usunąć."
+    try:
+        body = await _notes_call("DELETE", ctx.userdata.user_id, {"match": cleaned, "tag": "memory"})
+    except Exception:
+        logger.exception("forget_fact failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="forget_fact", error=True)
+        return "Nie udało się usunąć faktu z pamięci. Spróbuj ponownie."
+    if body.get("status") == 404:
+        return f"Nie znalazłam w trwałej pamięci wpisu pasującego do „{cleaned}”."
+    deleted = (body.get("deleted") or {}).get("text", cleaned)
+    ctx.userdata.tracer.emit("agent_action", tool="forget_fact", deleted=deleted[:200])
+    return f"Usunęłam z trwałej pamięci: {deleted}."
+
+
+def _norm_pl(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
+@function_tool
+async def remember_object_location(ctx: RunContext[Userdata], item_name: str) -> str:
+    """Visual memory: look at the current full-resolution camera frame to see where the user
+    placed `item_name` (e.g. keys, glasses, medicine, wallet) and save that location persistently
+    so the user can ask later 'gdzie położyłam ...?'."""
+    cleaned = (item_name or "").strip()
+    if not cleaned:
+        return "Powiedz proszę, jaki przedmiot mam zapamiętać."
+    image_b64 = await asyncio.to_thread(encode_latest_frame, ctx.userdata.frames)
+    if not image_b64:
+        return "Nie widzę obecnie obrazu z kamery. Skieruj kamerę na przedmiot i powiedz jeszcze raz, co zapamiętać."
+    t0 = time.monotonic()
+    question = (
+        f"Użytkowniczka odkłada przedmiot: „{cleaned}” i prosi o zapamiętanie, gdzie dokładnie leży. "
+        "Opisz w 1-2 bardzo konkretnych zdaniach po polsku (bez markdownu), dokładnie na czym i obok jakich "
+        "charakterystycznych punktów odniesienia (np. po lewej/prawej stronie stołu, przy lampce, na półce "
+        "w przedpokoju) znajduje się ten przedmiot. Jeśli nie widzisz tego przedmiotu w kadrze, napisz to wprost."
+    )
+    try:
+        desc = await run_analyze_photo(
+            _get_search_client(),
+            image_b64=image_b64,
+            question=question,
+            use_web_search=False,
+        )
+        now_label = format_polish_now()
+        entry = f"{cleaned}: {desc} (zapisano: {now_label})"
+        body = await _notes_call("POST", ctx.userdata.user_id, {"text": entry, "tag": "places"})
+        if body.get("status") != 201:
+            raise RuntimeError(f"gateway returned {body.get('status')}")
+    except Exception:
+        logger.exception("remember_object_location failed: user=%s item=%r", ctx.userdata.user_id, cleaned)
+        ctx.userdata.tracer.emit("agent_action", tool="remember_object_location", item=cleaned, error=True)
+        return "Nie udało się zapisać lokalizacji przedmiotu. Spróbuj jeszcze raz."
+    ctx.userdata.tracer.emit(
+        "agent_action",
+        tool="remember_object_location",
+        item=cleaned,
+        latency_s=round(time.monotonic() - t0, 2),
+    )
+    return f"Zapamiętałam lokalizację ({cleaned}): {desc}"
+
+
+@function_tool
+async def find_object_location(ctx: RunContext[Userdata], item_name: str = "") -> str:
+    """Recall where an object was last placed using saved visual memory entries (newest first).
+    Leave item_name empty to list all recently remembered object locations."""
+    try:
+        body = await _notes_call("GET", ctx.userdata.user_id, query="?tag=places")
+    except Exception:
+        logger.exception("find_object_location failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="find_object_location", error=True)
+        return "Nie udało się odczytać zapisanych lokalizacji przedmiotów."
+    notes = body.get("notes") or []
+    if not notes:
+        return "Nie masz jeszcze żadnych zapisanych miejsc odłożenia przedmiotów."
+
+    query = _norm_pl(item_name)
+    if not query:
+        lines = [f"- {n['text']}" for n in notes[:8]]
+        return "Ostatnio zapamiętane miejsca przedmiotów (od najnowszych):\n" + "\n".join(lines)
+
+    q_tokens = [tok for tok in re.split(r"[^a-z0-9]+", query) if len(tok) >= 3]
+    matched: list[str] = []
+    for n in notes:
+        txt = str(n.get("text") or "")
+        norm_txt = _norm_pl(txt)
+        if query in norm_txt or any(
+            (tok[:4] if len(tok) >= 5 else tok) in norm_txt for tok in q_tokens
+        ):
+            matched.append(txt)
+
+    if matched:
+        lines = [f"- {m}" for m in matched[:3]]
+        return f"Zapisane miejsca dla „{item_name}” (od najnowszego):\n" + "\n".join(lines)
+
+    # Return recent saved places anyway so the assistant can recognize synonyms (e.g. portfel vs portmonetka).
+    lines = [f"- {n['text']}" for n in notes[:6]]
+    return (
+        f"Nie znalazłam dokładnego wpisu o nazwie „{item_name}”. "
+        "Oto ostatnio zapamiętane przedmioty:\n" + "\n".join(lines)
+    )
+
+
+@function_tool
+async def warsaw_transit(
+    ctx: RunContext[Userdata],
+    stop_name: str = "",
+    line: str = "",
+    direction: str = "",
+) -> str:
+    """Check Warsaw public transit (WTP) departures by stop name (e.g. 'Rondo ONZ', 'Centrum'),
+    optional line number, and optional direction. Leave stop_name empty to use iPhone GPS."""
+    t0 = time.monotonic()
+    try:
+        res = await run_warsaw_transit(
+            stop_name=stop_name,
+            line=line,
+            direction=direction,
+            room=ctx.userdata.room,
+            participant_identity=ctx.userdata.participant_identity,
+            client=_get_search_client(),
+        )
+    except Exception as exc:
+        logger.exception("warsaw_transit failed: user=%s stop=%r", ctx.userdata.user_id, stop_name)
+        ctx.userdata.tracer.emit("agent_action", tool="warsaw_transit", stop=stop_name, error=True)
+        return f"Nie udało się sprawdzić rozkładu jazdy WTP: {exc}"
+    ctx.userdata.tracer.emit(
+        "agent_action",
+        tool="warsaw_transit",
+        stop=stop_name,
+        line=line,
+        latency_s=round(time.monotonic() - t0, 2),
+    )
+    return res
+
+
+@function_tool
+async def get_current_location(ctx: RunContext[Userdata]) -> str:
+    """Determine the user's exact street address, building number, and district using iPhone GPS
+    and OpenStreetMap reverse geocoding."""
+    t0 = time.monotonic()
+    try:
+        res = await run_get_current_location(
+            room=ctx.userdata.room,
+            participant_identity=ctx.userdata.participant_identity,
+        )
+    except Exception as exc:
+        logger.exception("get_current_location failed: user=%s", ctx.userdata.user_id)
+        ctx.userdata.tracer.emit("agent_action", tool="get_current_location", error=True)
+        return f"Nie udało się ustalić dokładnej lokalizacji: {exc}"
+    ctx.userdata.tracer.emit("agent_action", tool="get_current_location", latency_s=round(time.monotonic() - t0, 2))
+    return res
+
+
+@function_tool
+async def list_capabilities(ctx: RunContext[Userdata], topic: str = "") -> str:
+    """Explain VisionClaw's available features and example Polish voice commands.
+    Pass topic='' for an overview of all features, or a specific topic like 'skaner',
+    'leki', 'stroj', 'zakupy', 'pamiec', 'poczta', 'kalendarz', 'rozklad', 'lokalizacja'."""
+    ctx.userdata.tracer.emit("agent_action", tool="list_capabilities", topic=topic)
+    return get_capabilities_guide(topic)
 
 
 # How long a tool call may hold the model's turn open before the answer is
@@ -1289,6 +1591,28 @@ def _watch_video(ctx: JobContext, holder: FrameHolder, tracer: "Tracer",
     return observed
 
 
+async def _load_persistent_memory(user_id: str) -> str:
+    """Fetch long-term remembered facts (tag='memory') from the persistent gateway store."""
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.get(
+                f"{_gateway_url()}/notes?tag=memory",
+                headers=_gateway_headers(user_id),
+                timeout=aiohttp.ClientTimeout(total=4),
+            ) as resp:
+                if resp.status != 200:
+                    return ""
+                body = await resp.json()
+        notes = body.get("notes") or []
+        if not notes:
+            return ""
+        lines = [f"- {n['text']}" for n in notes[:40] if n.get("text")]
+        return "\n\nZAPAMIĘTANE FAKTY Z POPRZEDNICH ROZMÓW:\n" + "\n".join(lines) if lines else ""
+    except Exception:
+        logger.debug("failed to preload persistent memory for user=%s", user_id, exc_info=True)
+        return ""
+
+
 async def entrypoint(ctx: JobContext):
     await ctx.connect()
 
@@ -1483,12 +1807,30 @@ async def entrypoint(ctx: JobContext):
 
     profile_text = get_user_profile()
     profile_context = f"\n\nKONTEKST I PREFERENCJE UŻYTKOWNICZKI:\n{profile_text}" if profile_text else ""
+    memory_context = await _load_persistent_memory(user_id)
     now_context = f"\n\nAktualna data i godzina: {format_polish_now()}"
     await session.start(
         agent=Agent(
-            instructions=INSTRUCTIONS + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else "") + profile_context + now_context,
+            instructions=(
+                INSTRUCTIONS
+                + (ASSISTIVE_INSTRUCTIONS if profile == "assistive" else "")
+                + profile_context
+                + memory_context
+                + now_context
+            ),
             tools=[
                 analyze_photo,
+                scan_barcode,
+                check_medicine,
+                check_outfit_or_room,
+                compare_product_price,
+                remember_fact,
+                forget_fact,
+                remember_object_location,
+                find_object_location,
+                warsaw_transit,
+                get_current_location,
+                list_capabilities,
                 quick_search,
                 get_current_datetime,
                 list_calendar_events,
