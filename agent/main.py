@@ -653,7 +653,8 @@ async def forget_fact(ctx: RunContext[Userdata], match: str) -> str:
 
 
 def _norm_pl(text: str) -> str:
-    norm = unicodedata.normalize("NFKD", (text or "").strip().lower())
+    cleaned = (text or "").strip().lower().replace("ł", "l")
+    norm = unicodedata.normalize("NFKD", cleaned)
     return "".join(ch for ch in norm if not unicodedata.combining(ch))
 
 

@@ -502,7 +502,8 @@ async def run_create_calendar_event(
 # ---------------------------------------------------------------------------
 
 def _normalize_alias(text: str) -> str:
-    norm = unicodedata.normalize("NFKD", text.strip().lower())
+    cleaned = text.strip().lower().replace("ł", "l")
+    norm = unicodedata.normalize("NFKD", cleaned)
     return "".join(ch for ch in norm if not unicodedata.combining(ch))
 
 
@@ -1255,27 +1256,52 @@ def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+_WTP_NEW_API = "https://dane.um.warszawa.pl/api/action/"
+_WTP_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
+
+
+def _wtp_is_jwt(api_key: str) -> bool:
+    return bool(_WTP_JWT_RE.match(api_key.strip()))
+
+
+def _wtp_row_to_dict(row: Any) -> dict[str, Any]:
+    entries = row if isinstance(row, list) else (row.get("values") or [] if isinstance(row, dict) else [])
+    return {
+        item.get("key"): item.get("value")
+        for item in entries
+        if isinstance(item, dict) and "key" in item
+    }
+
+
 async def _wtp_get_stops(http: aiohttp.ClientSession, api_key: str) -> list[dict[str, Any]]:
     global _WTP_STOPS_CACHE
     now = time.monotonic()
     if _WTP_STOPS_CACHE and (now - _WTP_STOPS_CACHE[0]) < _WTP_STOPS_TTL_S:
         return _WTP_STOPS_CACHE[1]
 
-    url = "https://api.um.warszawa.pl/api/action/dbstore_get/"
-    params = {"id": "ab75c33d-3a26-4342-b36a-6e5fef0a3ac3", "apikey": api_key}
-    async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-        data = await resp.json()
+    if _wtp_is_jwt(api_key):
+        url = _WTP_NEW_API + "get_ztm_przystanki_komunikacji_miejskiej"
+        headers = {"Authorization": api_key.strip()}
+        async with http.post(url, headers=headers, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"dane.um.warszawa.pl HTTP {resp.status}")
+            raw_rows = await resp.json()
+    else:
+        url = "https://api.um.warszawa.pl/api/action/dbstore_get/"
+        params = {"id": "ab75c33d-3a26-4342-b36a-6e5fef0a3ac3", "apikey": api_key}
+        async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            data = await resp.json()
+        raw_rows = data.get("result") if isinstance(data, dict) else data
 
-    raw_rows = data.get("result")
     if not isinstance(raw_rows, list):
         raise RuntimeError(f"WTP API zwróciło nieoczekiwaną odpowiedź: {str(raw_rows)[:120]}")
 
     stops: list[dict[str, Any]] = []
     for row in raw_rows:
-        vals = {item.get("key"): item.get("value") for item in (row.get("values") or [])}
-        name = (vals.get("nazwa_zespolu") or "").strip()
-        zespol = (vals.get("zespol") or "").strip()
-        slupek = (vals.get("slupek") or "").strip()
+        vals = _wtp_row_to_dict(row)
+        name = str(vals.get("nazwa_zespolu") or "").strip()
+        zespol = str(vals.get("zespol") or "").strip()
+        slupek = str(vals.get("slupek") or "").strip()
         if not name or not zespol or not slupek:
             continue
         try:
@@ -1288,7 +1314,7 @@ async def _wtp_get_stops(http: aiohttp.ClientSession, api_key: str) -> list[dict
             "norm_name": _normalize_alias(name),
             "zespol": zespol,
             "slupek": slupek,
-            "direction": (vals.get("kierunek") or "").strip(),
+            "direction": str(vals.get("kierunek") or "").strip(),
             "lat": lat,
             "lon": lon,
         })
@@ -1304,22 +1330,36 @@ async def _wtp_departures_for_post(
     now_dt: datetime,
 ) -> list[tuple[int, str, str, str]]:
     """Return list of (minutes_away, line, hhmm, direction) within next 60 min."""
-    lines_url = "https://api.um.warszawa.pl/api/action/dbtimetable_get/"
-    params_lines = {
-        "id": "88cd555f-6f31-43ca-9de4-66c479ad5942",
-        "busstopId": stop["zespol"],
-        "busstopNr": stop["slupek"],
-        "apikey": api_key,
-    }
-    async with http.get(lines_url, params=params_lines, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-        ldata = await resp.json()
-    raw_lines = ldata.get("result") or []
+    is_jwt = _wtp_is_jwt(api_key)
+    auth_headers = {"Authorization": api_key.strip()}
+    if is_jwt:
+        async with http.post(
+            _WTP_NEW_API + "get_ztm_lista_linii_na_przystanku",
+            headers=auth_headers,
+            json={"busstopId": stop["zespol"], "busstopNr": stop["slupek"]},
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as resp:
+            if resp.status != 200:
+                return []
+            raw_lines = await resp.json()
+    else:
+        lines_url = "https://api.um.warszawa.pl/api/action/dbtimetable_get/"
+        params_lines = {
+            "id": "88cd555f-6f31-43ca-9de4-66c479ad5942",
+            "busstopId": stop["zespol"],
+            "busstopNr": stop["slupek"],
+            "apikey": api_key,
+        }
+        async with http.get(lines_url, params=params_lines, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            ldata = await resp.json()
+        raw_lines = ldata.get("result") if isinstance(ldata, dict) else ldata
+
     lines: list[str] = []
     if isinstance(raw_lines, list):
         for entry in raw_lines:
-            for kv in entry.get("values") or []:
-                if kv.get("key") == "linia" and kv.get("value"):
-                    lines.append(str(kv["value"]).strip())
+            vals = _wtp_row_to_dict(entry)
+            if vals.get("linia"):
+                lines.append(str(vals["linia"]).strip())
 
     want_line = filter_line.strip().upper()
     if want_line:
@@ -1331,25 +1371,40 @@ async def _wtp_departures_for_post(
     upcoming: list[tuple[int, str, str, str]] = []
 
     async def _fetch_line(ln: str) -> None:
-        p = {
-            "id": "e923fa0e-d96c-43f9-ae6e-60518c9f3238",
-            "busstopId": stop["zespol"],
-            "busstopNr": stop["slupek"],
-            "line": ln,
-            "apikey": api_key,
-        }
         try:
-            async with http.get(lines_url, params=p, timeout=aiohttp.ClientTimeout(total=10)) as r:
-                tdata = await r.json()
+            if is_jwt:
+                async with http.post(
+                    _WTP_NEW_API + "get_ztm_odjazdy_linii_z_przystanku",
+                    headers=auth_headers,
+                    json={"busstopId": stop["zespol"], "busstopNr": stop["slupek"], "line": ln},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as r:
+                    if r.status != 200:
+                        return
+                    rows = await r.json()
+            else:
+                p = {
+                    "id": "e923fa0e-d96c-43f9-ae6e-60518c9f3238",
+                    "busstopId": stop["zespol"],
+                    "busstopNr": stop["slupek"],
+                    "line": ln,
+                    "apikey": api_key,
+                }
+                async with http.get(
+                    "https://api.um.warszawa.pl/api/action/dbtimetable_get/",
+                    params=p,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as r:
+                    tdata = await r.json()
+                rows = tdata.get("result") if isinstance(tdata, dict) else tdata
         except Exception:
             return
-        rows = tdata.get("result") or []
         if not isinstance(rows, list):
             return
         for row in rows:
-            vals = {kv.get("key"): kv.get("value") for kv in (row.get("values") or [])}
-            czas = (vals.get("czas") or "").strip()
-            kierunek = (vals.get("kierunek") or stop["direction"] or "").strip()
+            vals = _wtp_row_to_dict(row)
+            czas = str(vals.get("czas") or "").strip()
+            kierunek = str(vals.get("kierunek") or stop["direction"] or "").strip()
             parts = czas.split(":")
             if len(parts) < 2:
                 continue
