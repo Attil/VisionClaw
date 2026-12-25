@@ -1404,8 +1404,9 @@ def _patch_google_realtime_reconnect() -> None:
         return
     orig = _GoogleRealtimeSession._mark_restart_needed
 
-    def _patched_mark_restart_needed(self, on_error: bool = False) -> None:
-        orig(self, on_error=on_error)
+    def _patched_mark_restart_needed(self, *args, **kwargs) -> None:
+        orig(self, *args, **kwargs)
+        on_error = kwargs.get("on_error", args[0] if args else False)
         if on_error:
             self._fresh_session_needed = True
 
