@@ -527,7 +527,9 @@ final class LiveKitSession: NSObject, ObservableObject {
   /// Hangs up. `failure` ends the call in `.failed` instead of `.disconnected`,
   /// for a room that dropped under us rather than one the user left, so the
   /// screen, announcements and cues report a lost connection, not a hang-up.
-  func stop(failure: String? = nil) async {
+  /// Pass `keepPreview: false` on a voice/intent hang-up so the camera turns
+  /// completely off and saves battery until the next Quick Launch.
+  func stop(failure: String? = nil, keepPreview: Bool = true) async {
     isStopping = true
     defer { isStopping = false }
     // Invalidate any start() still waiting on the network so it cannot publish
@@ -551,7 +553,13 @@ final class LiveKitSession: NSObject, ObservableObject {
     hasGlassesFrame = false
     glassesFrameStale = false
     videoEstablishing = false
-    await startPreview()
+    if keepPreview {
+      await startPreview()
+    } else if let preview = previewTrack {
+      try? await preview.stop()
+      previewTrack = nil
+      glassesCapturerBox.capturer = nil
+    }
   }
 
   // MARK: - Captions (transcription text streams)
@@ -601,6 +609,12 @@ final class LiveKitSession: NSObject, ObservableObject {
       }
       try? await room.registerRpcMethod("location.current") { _ in
         await DeviceToolsBridge.getCurrentLocation()
+      }
+      try? await room.registerRpcMethod("call.end") { _ in
+        Task { @MainActor in
+          CallCommands.shared.endRequests.send()
+        }
+        return "{\"ok\":true}"
       }
     }
   }

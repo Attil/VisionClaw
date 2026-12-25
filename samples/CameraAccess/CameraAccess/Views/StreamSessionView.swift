@@ -27,7 +27,9 @@ struct StreamSessionView: View {
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
   @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.gemini.rawValue
   @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = true
+  @Environment(\.scenePhase) private var scenePhase
   @State private var glassesAutoStarted = false
+  @State private var autoRestartOnForeground = false
 
   private var captureSource: CaptureSource {
     CaptureSource(rawValue: captureSourceRaw) ?? .iPhoneCamera
@@ -141,18 +143,48 @@ struct StreamSessionView: View {
     // hangs up a live call; in glasses mode it wakes the stream, whose
     // .streaming status opens the call as usual.
     .onReceive(CallCommands.shared.startRequests) { _ in
+      autoRestartOnForeground = false
       Task {
         guard !liveKit.isActive else { return }
-        if captureSource == .glasses, !viewModel.isStreaming {
-          await viewModel.handleStartStreaming()
+        if captureSource == .glasses {
+          if !viewModel.isStreaming {
+            await viewModel.handleStartStreaming()
+          } else {
+            await liveKit.start()
+          }
         } else {
           await liveKit.start()
         }
       }
     }
     .onReceive(CallCommands.shared.endRequests) { _ in
+      autoRestartOnForeground = false
       Task {
-        if liveKit.isActive { await liveKit.stop() }
+        if liveKit.isActive { await liveKit.stop(keepPreview: false) }
+        if captureSource == .glasses, viewModel.isStreaming {
+          await viewModel.stopSession()
+        }
+      }
+    }
+    .onChange(of: scenePhase) { newPhase in
+      if newPhase == .background {
+        if !liveKit.isActive {
+          autoRestartOnForeground = true
+        }
+      } else if newPhase == .active, autoRestartOnForeground {
+        autoRestartOnForeground = false
+        Task {
+          guard !liveKit.isActive else { return }
+          if captureSource == .glasses {
+            if !viewModel.isStreaming {
+              await viewModel.handleStartStreaming()
+            } else {
+              await liveKit.start()
+            }
+          } else {
+            await liveKit.start()
+          }
+        }
       }
     }
     .onChange(of: captureSourceRaw) { newRaw in

@@ -1705,6 +1705,7 @@ _CAPABILITIES_OVERVIEW = (
     "Po siódme: poczta Gmail i Kalendarz — czytam najnowsze maile, wysyłam maile po potwierdzeniu oraz sprawdzam i dopisuję wydarzenia w Kalendarzu. "
     "Po ósme: rozkład jazdy WTP Warszawa na żywo oraz sprawdzanie dokładnego adresu GPS, gdzie jesteś. "
     "Po dziewiąte: szybkie wyszukiwanie aktualnych informacji w internecie, na przykład pogody czy godzin otwarcia. "
+    "Gdy chcesz zakończyć rozmowę i wyłączyć kamery, wystarczy powiedzieć na przykład: Kończymy rozmowę albo Rozłącz się. "
     "Powiedz, o której z tych funkcji chcesz usłyszeć dokładniej z przykładami komend."
 )
 
@@ -1718,6 +1719,7 @@ _CAPABILITIES_TOPICS: dict[str, str] = {
     "kalendarz": "Kalendarz iPhone'a: powiedz Co mam dzisiaj w kalendarzu, Co mam w tym tygodniu, albo Dodaj do kalendarza basen w piątek o 18.",
     "rozklad": "Rozkład jazdy WTP Warszawa: powiedz Za ile mam tramwaj z wybranego przystanku, albo Jakie autobusy odjeżdżają z mojego przystanku. Jeśli masz zapisany ulubiony przystanek w pamięci, wystarczy powiedzieć z mojego przystanku.",
     "lokalizacja": "Sprawdzanie gdzie jesteś: powiedz Gdzie dokładnie jestem, albo Pod jakim adresem się znajduję. Podam ulicę, numer budynku i dzielnicę na podstawie GPS z iPhone'a.",
+    "koniec": "Kończenie rozmowy głosem: powiedz Kończymy rozmowę, Do widzenia, rozłącz się albo Wyłącz VisionClaw. Pożegnam się i wyłączę połączenie oraz kamerę okularów, a później możesz mnie znów włączyć szybkim uruchomieniem.",
 }
 
 
@@ -1735,6 +1737,7 @@ def get_capabilities_guide(topic: str = "") -> str:
         (("kalendar", "wydarzen", "spotkan", "termin"), "kalendarz"),
         (("rozklad", "tramwaj", "autobus", "metro", "przystan", "wtp", "dojazd"), "rozklad"),
         (("gdzie jestem", "lokaliz", "gps", "adres", "ulic"), "lokalizacja"),
+        (("koniec", "koncz", "rozlacz", "wylacz", "zamknij", "do widzenia"), "koniec"),
     ]
     for keys, target in keyword_map:
         if any(k in raw for k in keys):

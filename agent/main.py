@@ -96,6 +96,7 @@ Do pamięci wizualnej odłożonych przedmiotów („zapamiętaj, gdzie położy�
 Do rozkładu jazdy i najbliższych odjazdów komunikacji miejskiej WTP Warszawa używaj warsaw_transit (jeśli użytkowniczka powie „z mojego przystanku”, sprawdź zapisany przystanek w zapamiętanych faktach albo wywołaj z pustym stop_name, by użyć GPS).
 Do sprawdzania dokładnego adresu i dzielnicy na podstawie GPS z iPhone'a („gdzie dokładnie jestem?”) używaj get_current_location.
 Gdy użytkowniczka zapyta „jakie masz funkcje?”, „co potrafisz?”, „w czym możesz pomóc?” albo „jak uruchomić funkcję X?”, używaj narzędzia list_capabilities i opowiedz naturalnie po polsku.
+Gdy użytkowniczka wyraźnie mówi, że kończy rozmowę (np. „kończymy rozmowę”, „do widzenia, rozłącz się”, „wyłącz się”, „wyłącz VisionClaw”, „dzięki, to na razie wszystko — rozłącz”), wywołaj narzędzie end_conversation, a następnie pożegnaj się jednym krótkim zdaniem — rozmowa rozłączy się automatycznie. NIE wywołuj end_conversation przy zwykłym „dziękuję”, jeśli nie wyraziła chęci zakończenia rozmowy.
 Do sprawdzania i dodawania wydarzeń w kalendarzu używaj list_calendar_events oraz create_calendar_event (w razie potrzeby sprawdź aktualną datę narzędziem get_current_datetime).
 Do sprawdzania i czytania skrzynki e-mail (najnowsze wiadomości, nieprzeczytane, wyszukiwanie od konkretnego nadawcy) używaj list_emails oraz read_email.
 Do wysyłania wiadomości e-mail używaj send_email. WAŻNE: gdy użytkowniczka mówi, do kogo wysłać maila po imieniu lub relacji (np. „do Damiana”, „do syna”, „do Kasi”), NIE proś jej najpierw o dyktowanie ani literowanie adresu e-mail — od razu przekaż samo imię w polu `to` (np. `to="Damian"`) przy `confirmed=false`, bo narzędzie samo wyszukuje adres w książce adresowej i Kontaktach na iPhonie. KRYTYCZNA ZASADA BEZPIECZEŃSTWA: przed wysłaniem maila ZAWSZE wywołaj najpierw send_email z confirmed=false, przeczytaj na głos znalezionego odbiorcę, temat i pełną treść i zapytaj użytkowniczkę o wyraźne potwierdzenie; dopiero po jej wyraźnym „tak, wyślij” wywołaj send_email z confirmed=true.
@@ -272,6 +273,7 @@ class Userdata:
     # model tends to re-fire the tool when the first is slow (double-fire), and
     # two live CUA runs mean double cost and duplicate relays.
     browse_job: "asyncio.Future[str] | None" = None
+    ending_call: bool = False
 
 
 _RELAY_STOPWORDS = {"finished", "earlier", "result", "research", "summary", "shopping", "however", "because"}
@@ -798,9 +800,72 @@ async def get_current_location(ctx: RunContext[Userdata]) -> str:
 async def list_capabilities(ctx: RunContext[Userdata], topic: str = "") -> str:
     """Explain VisionClaw's available features and example Polish voice commands.
     Pass topic='' for an overview of all features, or a specific topic like 'skaner',
-    'leki', 'stroj', 'zakupy', 'pamiec', 'poczta', 'kalendarz', 'rozklad', 'lokalizacja'."""
+    'leki', 'stroj', 'zakupy', 'pamiec', 'poczta', 'kalendarz', 'rozklad', 'lokalizacja', 'koniec'."""
     ctx.userdata.tracer.emit("agent_action", tool="list_capabilities", topic=topic)
     return get_capabilities_guide(topic)
+
+
+@function_tool
+async def end_conversation(ctx: RunContext[Userdata]) -> str:
+    """End and hang up the current VisionClaw call cleanly after speaking a brief farewell.
+    Call ONLY when the user clearly asks to end/hang up/turn off the conversation (e.g.
+    'kończymy rozmowę', 'do widzenia, rozłącz się', 'wyłącz się', 'wyłącz VisionClaw')."""
+    if ctx.userdata.ending_call:
+        return "Rozłączanie jest już w toku — pożegnaj się krótko."
+    ctx.userdata.ending_call = True
+    ctx.userdata.tracer.emit("agent_action", tool="end_conversation")
+
+    session = ctx.session
+    room = ctx.userdata.room
+    participant_identity = ctx.userdata.participant_identity
+    user_id = ctx.userdata.user_id
+
+    async def _graceful_hangup() -> None:
+        # Give Gemini time to start and finish speaking its short farewell so the
+        # goodbye is never cut off mid-word on Ray-Ban Meta Bluetooth speakers.
+        start_t = time.monotonic()
+        saw_speaking = False
+        while time.monotonic() - start_t < 6.5:
+            await asyncio.sleep(0.2)
+            state = getattr(session, "agent_state", "")
+            if state == "speaking":
+                saw_speaking = True
+            elif saw_speaking and (time.monotonic() - start_t) >= 1.2:
+                break
+            elif not saw_speaking and (time.monotonic() - start_t) >= 3.0:
+                break
+        await asyncio.sleep(0.7)  # audio tail buffer for Bluetooth playback
+
+        # Ask iPhone client to cleanly end both LiveKit and Ray-Ban Meta stream
+        # so the app goes idle and is immediately ready for Quick Launch later.
+        if room is not None and participant_identity:
+            try:
+                await room.local_participant.perform_rpc(
+                    destination_identity=participant_identity,
+                    method="call.end",
+                    payload="{}",
+                    response_timeout=3.5,
+                )
+                logger.info("end_conversation: iOS call.end RPC acknowledged for user=%s", user_id)
+            except Exception as exc:
+                logger.info("end_conversation: iOS call.end RPC skipped/unavailable (%s)", exc)
+
+        await asyncio.sleep(0.3)
+        try:
+            await session.aclose()
+        except Exception:
+            logger.debug("end_conversation session.aclose error", exc_info=True)
+        if room is not None:
+            try:
+                await room.disconnect()
+            except Exception:
+                logger.debug("end_conversation room.disconnect error", exc_info=True)
+
+    _spawn_bg(_graceful_hangup())
+    return (
+        "Rozmowa rozłączy się automatycznie za chwilę. "
+        "Pożegnaj się teraz jednym bardzo krótkim, miłym zdaniem po polsku (np. 'Do usłyszenia!')."
+    )
 
 
 # How long a tool call may hold the model's turn open before the answer is
@@ -1834,6 +1899,7 @@ async def entrypoint(ctx: JobContext):
                 warsaw_transit,
                 get_current_location,
                 list_capabilities,
+                end_conversation,
                 quick_search,
                 get_current_datetime,
                 list_calendar_events,

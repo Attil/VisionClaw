@@ -255,6 +255,7 @@ struct LiveKitStreamView: View {
     // Assistive mode adds a short sound to the same transitions (Earcons plays
     // nothing when it is off), for users who do not run VoiceOver at all.
     .onChange(of: session.state) { newState in
+      UIApplication.shared.isIdleTimerDisabled = (newState == .connected || newState == .connecting)
       switch newState {
       case .connected:
         A11y.announce("Session started")
